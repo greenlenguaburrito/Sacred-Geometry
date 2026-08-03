@@ -121,9 +121,13 @@ pub async fn record_strike_and_maybe_slash(state: &AppState, wallet_address: &st
         return Ok(());
     }
 
-    let staked_f64: f64 = staked_amount.to_string().parse().unwrap_or(0.0);
-    let slash_amount_f64 = staked_f64 * state.config.slash_fraction;
-    let slash_amount = BigDecimal::from_str(&format!("{:.18}", slash_amount_f64)).map_err(internal_err)?;
+    // slash_fraction is a fixed governance literal, so a one-time
+    // string-formatted conversion is fine; staked_amount itself (which can
+    // be large/precise) stays in BigDecimal rather than round-tripping
+    // through f64.
+    let slash_fraction_bd =
+        BigDecimal::from_str(&format!("{:.18}", state.config.slash_fraction)).map_err(internal_err)?;
+    let slash_amount = &staked_amount * &slash_fraction_bd;
 
     // Slashed value is burned, not redistributed — it just never comes
     // back out of worker_stakes. No settle() call: burning is the absence

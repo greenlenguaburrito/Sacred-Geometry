@@ -62,6 +62,15 @@ private:
     VkCommandBuffer commandBuffer_ = VK_NULL_HANDLE;
 
     // Shader-dependent objects, recreated only when glsl_source changes.
+    // Cache size is 1 — holds exactly one compiled shader at a time, keyed
+    // by exact string equality. Fine when a worker processes runs of tiles
+    // from the same shader consecutively (the common case, since one
+    // folder's tasks are queued together), but if polls happen to
+    // interleave tiles from multiple concurrently-uploaded shaders, this
+    // thrashes: every switch recompiles and rebuilds the whole pipeline,
+    // losing most of the caching benefit. Not a correctness issue — just a
+    // known scope limit on how much this cache can help; an LRU of a few
+    // entries would be the fix if interleaving turns out to be common.
     std::string cachedGlslSource_;
     VkShaderModule cachedShaderModule_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout cachedDescriptorSetLayout_ = VK_NULL_HANDLE;

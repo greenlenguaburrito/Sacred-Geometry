@@ -71,15 +71,7 @@ pub fn check_glsl_source(source: &str, max_loop_iterations: u32) -> Result<(), S
     let expanded = expand_simple_defines(source);
 
     let all_for_loops = FOR_KEYWORD_RE.find_iter(&expanded).count();
-    let mut bounded_loops_seen = 0;
-
-    for caps in FOR_LOOP_RE.captures_iter(&expanded) {
-        bounded_loops_seen += 1;
-        let bound: u32 = caps[1].parse().unwrap_or(u32::MAX);
-        if bound > max_loop_iterations {
-            return Err(SandboxViolation::LoopCapExceeded(max_loop_iterations));
-        }
-    }
+    let bounded_loops_seen = FOR_LOOP_RE.find_iter(&expanded).count();
 
     // Any `for (` our bound-extraction regex couldn't parse a literal
     // numeric bound from is a loop we can't statically prove terminates
@@ -87,6 +79,77 @@ pub fn check_glsl_source(source: &str, max_loop_iterations: u32) -> Result<(), S
     // it through unchecked.
     if bounded_loops_seen < all_for_loops {
         return Err(SandboxViolation::LoopCapExceeded(max_loop_iterations));
+    }
+
+    check_loop_nesting(&expanded, max_loop_iterations)
+}
+
+struct LoopSpan {
+    header_start: usize,
+    body_start: usize,
+    body_end: usize,
+    bound: u32,
+}
+
+/// Finds the `}` matching the `{` at `open_pos` via simple depth counting.
+fn find_matching_brace(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let mut depth: i32 = 0;
+    for (i, &b) in bytes.iter().enumerate().skip(open_pos) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Each individual `for` loop passing the 256-iteration cap on its own
+/// bound isn't enough — nested loops multiply. `for(i<256){ for(j<256){} }`
+/// has both loops individually within cap but executes 65536+ iterations.
+/// For every loop, multiplies its bound by every ancestor loop's bound
+/// (any other loop whose body span contains this loop's header) and
+/// rejects if that product exceeds the cap.
+fn check_loop_nesting(source: &str, max_loop_iterations: u32) -> Result<(), SandboxViolation> {
+    let bytes = source.as_bytes();
+    let mut loops = Vec::new();
+
+    for caps in FOR_LOOP_RE.captures_iter(source) {
+        let m = caps.get(0).unwrap();
+        let bound: u32 = caps[1].parse().unwrap_or(u32::MAX);
+
+        let Some(body_start) = bytes[m.end()..].iter().position(|&b| b == b'{').map(|p| p + m.end()) else {
+            // No body brace found within the rest of the source (malformed
+            // or a brace-less single-statement loop) — can't establish
+            // nesting bounds for it, so treat it as unbounded rather than
+            // silently skipping the nesting check.
+            return Err(SandboxViolation::LoopCapExceeded(max_loop_iterations));
+        };
+        let Some(body_end) = find_matching_brace(bytes, body_start) else {
+            return Err(SandboxViolation::LoopCapExceeded(max_loop_iterations));
+        };
+
+        loops.push(LoopSpan { header_start: m.start(), body_start, body_end, bound });
+    }
+
+    for (idx, l) in loops.iter().enumerate() {
+        let mut product: u64 = l.bound as u64;
+        for (other_idx, other) in loops.iter().enumerate() {
+            if other_idx == idx {
+                continue;
+            }
+            if other.body_start < l.header_start && l.header_start < other.body_end {
+                product = product.saturating_mul(other.bound as u64);
+            }
+        }
+        if product > max_loop_iterations as u64 {
+            return Err(SandboxViolation::LoopCapExceeded(max_loop_iterations));
+        }
     }
 
     Ok(())
@@ -136,6 +199,31 @@ mod tests {
             check_glsl_source(src, 256),
             Err(SandboxViolation::LoopCapExceeded(_))
         ));
+    }
+
+    #[test]
+    fn rejects_nested_loops_whose_product_exceeds_cap() {
+        // Each loop individually is within the 256 cap, but nested they
+        // execute 256*256 = 65536 total iterations.
+        let src = "void main() { for (int i = 0; i < 256; i++) { for (int j = 0; j < 256; j++) {} } }";
+        assert!(matches!(
+            check_glsl_source(src, 256),
+            Err(SandboxViolation::LoopCapExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_nested_loops_within_product_cap() {
+        let src = "void main() { for (int i = 0; i < 16; i++) { for (int j = 0; j < 16; j++) {} } }";
+        assert!(check_glsl_source(src, 256).is_ok());
+    }
+
+    #[test]
+    fn accepts_sibling_loops_not_nested() {
+        // Two loops at the same level (not nested in each other) shouldn't
+        // have their bounds multiplied together.
+        let src = "void main() { for (int i = 0; i < 200; i++) {} for (int j = 0; j < 200; j++) {} }";
+        assert!(check_glsl_source(src, 256).is_ok());
     }
 
     #[test]

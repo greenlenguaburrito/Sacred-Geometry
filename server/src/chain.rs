@@ -17,6 +17,12 @@ use bigdecimal::BigDecimal;
 use sqlx::PgPool;
 
 pub async fn settle(db: &PgPool, wallet_address: &str, amount: &BigDecimal, reason: &str) -> Result<(), sqlx::Error> {
+    if amount < &BigDecimal::from(0) {
+        return Err(sqlx::Error::Protocol(format!(
+            "chain::settle called with negative amount ({amount}) for wallet {wallet_address}, reason {reason}"
+        )));
+    }
+
     let mut tx = db.begin().await?;
 
     sqlx::query(

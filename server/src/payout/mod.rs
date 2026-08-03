@@ -172,9 +172,13 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
     // §7.2: a slice of the pool is held back for uptime rewards before the
     // remainder is split by render share — "held-back percentage of the
     // GPU pool" per the plan, rather than a wholly separate emission.
-    let gpu_pool_value_f64: f64 = gpu_pool_value.to_string().parse().unwrap_or(0.0);
-    let uptime_pool_value = gpu_pool_value_f64 * state.config.uptime_reward_share;
-    let render_pool_value = gpu_pool_value_f64 - uptime_pool_value;
+    // uptime_reward_share is a fixed governance literal, so a one-time
+    // string-formatted conversion is fine; everything derived from it below
+    // stays in BigDecimal rather than round-tripping actual payout amounts
+    // through f64, which can't represent these values exactly at scale.
+    let uptime_share_bd = to_bigdecimal(state.config.uptime_reward_share)?;
+    let uptime_pool_value = &gpu_pool_value * &uptime_share_bd;
+    let render_pool_value = &gpu_pool_value - &uptime_pool_value;
 
     let shares: Vec<(String, i64)> = sqlx::query_as(
         "SELECT gpu_worker_address, SUM(valid_shares_contributed)::bigint
@@ -187,9 +191,10 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
 
     let total_shares: i64 = shares.iter().map(|(_, s)| *s).sum();
     if total_shares > 0 {
+        let total_shares_bd = BigDecimal::from(total_shares);
         for (worker, worker_shares) in shares {
-            let fraction = worker_shares as f64 / total_shares as f64;
-            let amount = to_bigdecimal(render_pool_value * fraction)?;
+            let fraction = BigDecimal::from(worker_shares) / &total_shares_bd;
+            let amount = &render_pool_value * &fraction;
             chain::settle(&state.db, &worker, &amount, "gpu_render_reward")
                 .await
                 .map_err(internal_err)?;
@@ -202,7 +207,7 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
     // "uptime" should be measured either. If nobody currently qualifies,
     // this round's uptime_pool_value is simply never minted (not carried
     // over to the next folder) — a known simplification.
-    if uptime_pool_value > 0.0 {
+    if uptime_pool_value > BigDecimal::from(0) {
         let eligible: Vec<(String,)> = sqlx::query_as(
             "SELECT ws.wallet_address
              FROM worker_stakes ws
@@ -217,10 +222,9 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
         .map_err(internal_err)?;
 
         if !eligible.is_empty() {
-            let per_worker = uptime_pool_value / eligible.len() as f64;
+            let per_worker = &uptime_pool_value / BigDecimal::from(eligible.len() as i64);
             for (worker,) in eligible {
-                let amount = to_bigdecimal(per_worker)?;
-                chain::settle(&state.db, &worker, &amount, "uptime_reward")
+                chain::settle(&state.db, &worker, &per_worker, "uptime_reward")
                     .await
                     .map_err(internal_err)?;
             }

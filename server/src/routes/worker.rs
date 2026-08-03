@@ -262,15 +262,31 @@ pub async fn submit(
 
     let my_pixels = decode_pixels_f32(&sub.pixels_base64)?;
 
-    let group_lookup: Option<(Uuid,)> =
-        sqlx::query_as("SELECT tile_group_id FROM render_tasks WHERE task_id = $1")
-            .bind(sub.task_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(internal_err)?;
-    let Some((tile_group_id,)) = group_lookup else {
+    let group_lookup: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT tile_group_id, status::text, assigned_worker FROM render_tasks WHERE task_id = $1",
+    )
+    .bind(sub.task_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(internal_err)?;
+    let Some((tile_group_id, quick_status, quick_assigned_worker)) = group_lookup else {
         return Err((StatusCode::CONFLICT, "unknown task_id".into()));
     };
+
+    // Fast-fail before ever taking a row lock on the tile_group: a signed
+    // request only proves the caller controls some wallet, not that it's
+    // actually holding this specific task_id, so an arbitrary caller citing
+    // someone else's task shouldn't get to contend for that tile_group's
+    // lock at all. The FOR UPDATE'd re-check below is still the
+    // authoritative one (this is an unlocked read, so it's a hint, not a
+    // guarantee) — this only short-circuits the common invalid-caller case
+    // before it can delay the legitimate submitters.
+    if quick_status != "ASSIGNED" || quick_assigned_worker.as_deref() != Some(sub.worker_wallet.as_str()) {
+        return Err((
+            StatusCode::CONFLICT,
+            "task is not currently ASSIGNED to this worker (already timed out, submitted, or unknown task_id)".into(),
+        ));
+    }
 
     let mut tx = state.db.begin().await.map_err(internal_err)?;
 
@@ -384,10 +400,23 @@ pub async fn submit(
             // A5: both workers genuinely did the verified work on a Match,
             // so both get credited — see payout/mod.rs's doc comment for
             // why that differs from the decisive-tiebreak case below.
-            payout::record_share_and_settle_if_complete(&state, sub.task_id, &sub.worker_wallet, sub.step_count)
-                .await?;
-            payout::record_share_and_settle_if_complete(&state, sibling_task_id, &sibling_worker, sibling_step_count)
-                .await?;
+            // Both calls run regardless of whether the first errors — a
+            // transient failure crediting sub.worker_wallet must not skip
+            // sibling_worker's credit too. render_tasks status is already
+            // committed above, so there's no second chance to backfill a
+            // skipped share later.
+            let first_credit =
+                payout::record_share_and_settle_if_complete(&state, sub.task_id, &sub.worker_wallet, sub.step_count)
+                    .await;
+            let second_credit = payout::record_share_and_settle_if_complete(
+                &state,
+                sibling_task_id,
+                &sibling_worker,
+                sibling_step_count,
+            )
+            .await;
+            first_credit?;
+            second_credit?;
         }
         verify::ConsensusResult::RgbMismatch | verify::ConsensusResult::StepCountMismatch => {
             let my_rep = get_reputation(&state.db, &sub.worker_wallet).await.map_err(internal_err)?;

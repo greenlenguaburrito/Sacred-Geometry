@@ -49,6 +49,41 @@ pub async fn upload(
         return Err((StatusCode::BAD_REQUEST, "manifest must include at least one tile".into()));
     }
 
+    // A5: these fields multiply directly into V_total, which drives what
+    // gets minted at settlement — reject anything out of a sane range
+    // before it ever reaches the payout math, not after.
+    if !manifest.shader_complexity_estimate.is_finite()
+        || manifest.shader_complexity_estimate <= 0.0
+        || manifest.shader_complexity_estimate > state.config.max_shader_complexity_estimate
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "shader_complexity_estimate must be in (0, {}]",
+                state.config.max_shader_complexity_estimate
+            ),
+        ));
+    }
+    if manifest.resolution_width <= 0
+        || manifest.resolution_height <= 0
+        || manifest.resolution_width > state.config.max_resolution_dimension
+        || manifest.resolution_height > state.config.max_resolution_dimension
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "resolution_width/height must be in (0, {}]",
+                state.config.max_resolution_dimension
+            ),
+        ));
+    }
+    if manifest.tiles.len() > state.config.max_tiles_per_folder {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("too many tiles in one manifest (max {})", state.config.max_tiles_per_folder),
+        ));
+    }
+
     // §4 — static sandbox pass before a shader is ever queued.
     sandbox::check_glsl_source(&manifest.glsl_source, state.config.max_loop_iterations)
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;

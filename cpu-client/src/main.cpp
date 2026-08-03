@@ -1,10 +1,11 @@
 // A2 — CPU Architect Client (vertical-slice scaffold).
 //
-// The real evolutionary GLSL generator, tile/frame slicer, and async
-// uploader (master_plan_1.md §2 A2) aren't built yet. This program does the
-// minimum needed to validate the queue -> render -> verify loop end-to-end
-// per §6: package the one fixed test shader (shared/fixed_test_shader.h) as
-// a single-tile job folder and upload it.
+// The real evolutionary GLSL generator (master_plan_1.md §2 A2) isn't built
+// yet — see fixed_test_shader.h's doc comment for why that's blocked on A4
+// having real GLSL execution, not just a scaffolding gap. The tile slicer
+// piece IS real: this packages the one fixed shader as a job folder sliced
+// into a kTileGridCols x kTileGridRows grid (still §6's "one shader", now
+// several tiles) and uploads it in one manifest.
 //
 // Auth note: this client does not sign requests (no ed25519 in C++ here —
 // see server/src/auth.rs's RENDER_POOL_AUTH_DEV_MODE doc comment for why).
@@ -26,6 +27,32 @@ std::wstring to_wstring_ascii(const std::string& s) {
     return std::wstring(s.begin(), s.end());
 }
 
+// §2 A2: "client-side slicer: splits a script into ... a fixed spatial tile
+// grid." Divides the full resolution evenly into kTileGridCols x
+// kTileGridRows tiles (static_asserts in fixed_test_shader.h guarantee no
+// remainder pixels to account for).
+std::string build_tiles_json() {
+    using namespace fixed_test_shader;
+    const int tile_w = kResolutionWidth / kTileGridCols;
+    const int tile_h = kResolutionHeight / kTileGridRows;
+
+    std::ostringstream j;
+    j << "[";
+    bool first = true;
+    for (int row = 0; row < kTileGridRows; row++) {
+        for (int col = 0; col < kTileGridCols; col++) {
+            if (!first) j << ",";
+            first = false;
+            int x1 = col * tile_w;
+            int y1 = row * tile_h;
+            j << "{\"x1\":" << x1 << ",\"y1\":" << y1 << ",\"x2\":" << (x1 + tile_w) << ",\"y2\":" << (y1 + tile_h)
+              << "}";
+        }
+    }
+    j << "]";
+    return j.str();
+}
+
 std::string build_manifest_json(const std::string& wallet_address) {
     using namespace fixed_test_shader;
     std::ostringstream j;
@@ -36,7 +63,7 @@ std::string build_manifest_json(const std::string& wallet_address) {
       << "\"client_version\":\"0.1.0\","
       << "\"resolution_width\":" << kResolutionWidth << ","
       << "\"resolution_height\":" << kResolutionHeight << ","
-      << "\"tiles\":[{\"x1\":0,\"y1\":0,\"x2\":" << kResolutionWidth << ",\"y2\":" << kResolutionHeight << "}],"
+      << "\"tiles\":" << build_tiles_json() << ","
       << "\"shader_complexity_estimate\":1.0,"
       << "\"glsl_source\":\"" << json_min::escape(kGlslSource) << "\""
       << "}";
@@ -62,8 +89,9 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "cpu-client: uploading fixed test shader ("
-              << fixed_test_shader::kResolutionWidth << "x" << fixed_test_shader::kResolutionHeight
-              << ", 1 tile) as wallet " << wallet_address << "...\n";
+              << fixed_test_shader::kResolutionWidth << "x" << fixed_test_shader::kResolutionHeight << ", "
+              << (fixed_test_shader::kTileGridCols * fixed_test_shader::kTileGridRows) << " tiles) as wallet "
+              << wallet_address << "...\n";
 
     HttpResponse resp = http_post_json(host, port, L"/upload", build_manifest_json(wallet_address));
 

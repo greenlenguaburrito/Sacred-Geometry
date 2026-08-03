@@ -11,7 +11,7 @@ verify loop end-to-end before the economic layer (A5+) or Track B
 | Plan ref | Status |
 |---|---|
 | A1 — core server skeleton | Built: axum REST API, Postgres + Redis wiring, health check, version-check, governance config (§7.9) |
-| A2 — CPU architect client | Scaffolded: fixed test shader only (no real evolutionary generator yet), packages + uploads one job folder |
+| A2 — CPU architect client | Scaffolded: fixed test shader only (no real evolutionary generator — see below on why that's genuinely blocked, not just undone), but the tile-grid slicer is real and packages + uploads one job folder with multiple tiles |
 | A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
 | A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily) |
 | A5 (payout), A6 (stitch/curation), A7 (gallery) | Not built |
@@ -51,11 +51,18 @@ for that is §7.2 (stake + slash), not built yet.
   only, never enable this in a real deployment.** Wiring a vetted C++ crypto
   library (libsodium, etc.) into cpu-client/gpu-client is the next step
   before this flag can go away.
-- **No real GPU rendering.** gpu-client runs a software raymarcher in plain
-  C++ that mirrors the one fixed test shader's math
-  (`shared/fixed_test_shader.h`) instead of a real headless Vulkan/OpenGL
-  pipeline — there's no GLSL interpreter here. Fine for validating the loop
-  end-to-end; not fine for real user-submitted shaders.
+- **No real GPU rendering, and this is why A2's real generator isn't built
+  either.** gpu-client runs a software raymarcher in plain C++ that mirrors
+  the one fixed test shader's math (`shared/fixed_test_shader.h`) instead of
+  a real headless Vulkan/OpenGL pipeline — there's no GLSL interpreter here.
+  That's fine for validating the queue/tile/consensus machinery, but it
+  means A2's real evolutionary generator (different SDF combinations per
+  shader) can't be usefully built yet either: gpu-client would keep
+  rendering the same hardcoded sphere regardless of what shader it was
+  actually handed, silently producing wrong images for anything but that
+  one shader. Real shader diversity needs A4 to have genuine GLSL execution
+  first — a materially bigger build than this scaffold pass, flagged here
+  rather than started without sign-off.
 - **The C++ clients are unverified.** This dev environment has no C++
   compiler, CMake, or Docker installed, so `cpu-client`/`gpu-client` have
   not been compiled or run — only the Rust server has (`cargo check`,
@@ -95,14 +102,18 @@ cd cpu-client && cmake -B build && cmake --build build && build/Debug/cpu-client
 cd gpu-client && cmake -B build && cmake --build build && build/Debug/gpu-client.exe
 ```
 
-`cpu-client` uploads the one fixed shader as a single tile (queueing **two**
-render_task replicas server-side) and exits. Run `gpu-client` **twice**
-(two terminals, no `--wallet` needed — each gets its own random identity)
-to see the real consensus path: first instance's submission parks in
-`VERIFYING`, second instance's submission triggers the epsilon/step-count
-compare, both tasks land on `SUCCESS`. Run it only once and the second
-replica just sits `QUEUED` forever, waiting for a peer — that's expected,
-not a bug. Watch the server logs (`tracing`) to see it all happen.
+`cpu-client` uploads the one fixed shader sliced into a `kTileGridCols` x
+`kTileGridRows` grid (16 tiles by default, `shared/fixed_test_shader.h`) —
+queueing **two** render_task replicas per tile server-side (32 rows total)
+— and exits. Run `gpu-client` **at least twice** (separate terminals, no
+`--wallet` needed — each gets its own random identity) to see the real
+consensus path on each tile: the first instance to submit a given tile
+parks it in `VERIFYING`, the next instance's submission for that same tile
+triggers the epsilon/step-count compare, and both replicas land on
+`SUCCESS`. Run only one instance and half the replicas (the self-collision
+guard won't let one worker take both copies of a tile) just sit `QUEUED`
+forever waiting for a peer — that's expected, not a bug. Watch the server
+logs (`tracing`) to see it all happen.
 
 ## Repo layout
 
@@ -122,7 +133,10 @@ Matches `master_plan_1.md` §5:
 
 1. Wire a real C++ crypto library into both clients; retire
    `RENDER_POOL_AUTH_DEV_MODE`.
-2. A2's real evolutionary GLSL generator + multi-tile slicer.
+2. Real GLSL execution in gpu-client (headless Vulkan/OpenGL, or at minimum
+   a GLSL interpreter) — the actual blocker on A2's evolutionary generator,
+   not a scaffolding gap. A bigger build than anything so far; worth a
+   deliberate scope decision before starting, not a default next step.
 3. A5 payout ledger, once B1 has at least a stub settlement interface —
    `gpu_share_ledger`'s `Shares_Credit` should read naturally off the
    `step_count` already recorded per SUCCESS task.

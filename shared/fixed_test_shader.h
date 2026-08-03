@@ -19,6 +19,17 @@ constexpr int kMaxRaymarchSteps = 64; // well under the §4 256-iteration cap
 constexpr double kMaxDist = 20.0;
 constexpr double kSurfaceDist = 0.001;
 
+// Tile grid for cpu-client's slicer (§2 A2: "splits a script into ... a
+// fixed spatial tile grid"). Still one shader — this only exercises A3's
+// multi-tile-per-shader path and A4 assigning several distinct tiles out
+// across however many workers are polling, not shader diversity (that's
+// blocked on A4 having a real GLSL execution engine — see module doc
+// comment above).
+constexpr int kTileGridCols = 4;
+constexpr int kTileGridRows = 4;
+static_assert(kResolutionWidth % kTileGridCols == 0, "resolution must divide evenly into the tile grid");
+static_assert(kResolutionHeight % kTileGridRows == 0, "resolution must divide evenly into the tile grid");
+
 inline const char* kGlslSource = R"GLSL(
 // Fixed sacred-geometry-style test shader: single sphere SDF, raymarched.
 // Vertical-slice placeholder for the real CPU-side evolutionary generator (A2).

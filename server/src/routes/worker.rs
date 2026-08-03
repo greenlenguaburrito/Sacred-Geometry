@@ -96,10 +96,30 @@ pub async fn poll(
     auth::check_min_version(&req.client_version, state.config.min_client_version)
         .map_err(|e| (StatusCode::UPGRADE_REQUIRED, e.to_string()))?;
 
+    // §7.5 tiered routing: pulled from the worker's own registered row
+    // (set by capability_tier_for at /worker/register), never trusted from
+    // the poll request itself — an unregistered wallet defaults to tier 1
+    // (the least it could possibly claim), not the benefit of the doubt.
+    let worker_tier: Option<(i16,)> =
+        sqlx::query_as("SELECT capability_tier FROM workers WHERE wallet_address = $1")
+            .bind(&req.wallet_address)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(internal_err)?;
+    let worker_tier = worker_tier.map(|(t,)| t).unwrap_or(1);
+
     let mut redis_conn = state.redis.clone();
+    // Shrinks below `tier` on a confirmed self-collision (see below) so the
+    // rest of this poll() call can't get stuck re-popping the exact same
+    // stuck sibling forever — without this, a tier whose only queued item
+    // is the caller's own other replica would hand it back on every
+    // attempt, burning the whole MAX_POLL_ATTEMPTS budget on tier alone
+    // and never actually reaching easier tiers with real available work.
+    let mut ceiling = worker_tier;
 
     for _ in 0..MAX_POLL_ATTEMPTS {
-        let Some(task_id) = redis_queue::pop_task(&mut redis_conn).await.map_err(internal_err)? else {
+        let Some((task_id, tier)) = redis_queue::pop_task(&mut redis_conn, ceiling).await.map_err(internal_err)?
+        else {
             return Ok(Json(None));
         };
 
@@ -143,11 +163,14 @@ pub async fn poll(
         // first, or it's this worker's own sibling tile. Only the latter is
         // worth putting back immediately; the former is just gone.
         let self_collision: Option<(bool,)> = sqlx::query_as(
-            "SELECT EXISTS (
-                 SELECT 1 FROM render_tasks t
-                 JOIN render_tasks sib ON sib.tile_group_id = t.tile_group_id AND sib.task_id <> t.task_id
-                 WHERE t.task_id = $1 AND t.status = 'QUEUED' AND sib.assigned_worker = $2
-             )",
+            "SELECT
+                 EXISTS (
+                     SELECT 1 FROM render_tasks sib
+                     WHERE sib.tile_group_id = t.tile_group_id AND sib.task_id <> t.task_id
+                       AND sib.assigned_worker = $2
+                 ) AND t.status = 'QUEUED'
+             FROM render_tasks t
+             WHERE t.task_id = $1",
         )
         .bind(task_id)
         .bind(&req.wallet_address)
@@ -156,9 +179,21 @@ pub async fn poll(
         .map_err(internal_err)?;
 
         if matches!(self_collision, Some((true,))) {
-            redis_queue::requeue_at_front(&mut redis_conn, task_id)
+            redis_queue::requeue_at_front(&mut redis_conn, task_id, tier)
                 .await
                 .map_err(internal_err)?;
+            // Confirmed structural (this worker's own sibling), not a
+            // transient race — exclude this tier for the rest of this
+            // poll() call so the next attempt is forced strictly easier.
+            match tier.checked_sub(1) {
+                Some(lower) if lower >= 1 => ceiling = lower,
+                _ => return Ok(Json(None)),
+            }
+        } else {
+            // Someone else already took it (plain race, not structural) —
+            // a different item may still be waiting at the worker's own
+            // tier, so don't narrow the search.
+            ceiling = worker_tier;
         }
     }
 
@@ -223,13 +258,15 @@ pub(crate) async fn requeue_fresh_replica_pair(
     state: &AppState,
     shader_id: Uuid,
     tile: (i32, i32, i32, i32),
+    difficulty_tier: i16,
 ) -> Result<(), (StatusCode, String)> {
     let tile_group_id = Uuid::new_v4();
     let mut redis_conn = state.redis.clone();
     for _ in 0..2 {
         let (task_id,): (Uuid,) = sqlx::query_as(
-            "INSERT INTO render_tasks (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status, tile_group_id)
-             VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6) RETURNING task_id",
+            "INSERT INTO render_tasks
+                (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status, tile_group_id, difficulty_tier)
+             VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7) RETURNING task_id",
         )
         .bind(shader_id)
         .bind(tile.0)
@@ -237,10 +274,13 @@ pub(crate) async fn requeue_fresh_replica_pair(
         .bind(tile.2)
         .bind(tile.3)
         .bind(tile_group_id)
+        .bind(difficulty_tier)
         .fetch_one(&state.db)
         .await
         .map_err(internal_err)?;
-        redis_queue::push_task(&mut redis_conn, task_id).await.map_err(internal_err)?;
+        redis_queue::push_task(&mut redis_conn, task_id, difficulty_tier)
+            .await
+            .map_err(internal_err)?;
     }
     Ok(())
 }
@@ -300,24 +340,35 @@ pub async fn submit(
     // (rather than "my row" then "the sibling" as two separate lock
     // acquisitions) is what avoids a deadlock between two transactions each
     // trying to lock the other's already-held row.
-    let rows: Vec<(Uuid, String, Option<String>, Option<i64>, Option<String>, Uuid, i32, i32, i32, i32)> =
-        sqlx::query_as(
-            "SELECT task_id, status::text, assigned_worker, step_count, pixels_base64,
-                    shader_id, tile_x1, tile_y1, tile_x2, tile_y2
-             FROM render_tasks
-             WHERE tile_group_id = $1
-             ORDER BY task_id
-             FOR UPDATE",
-        )
-        .bind(tile_group_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(internal_err)?;
+    let rows: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Uuid,
+        i32,
+        i32,
+        i32,
+        i32,
+        i16,
+    )> = sqlx::query_as(
+        "SELECT task_id, status::text, assigned_worker, step_count, pixels_base64,
+                shader_id, tile_x1, tile_y1, tile_x2, tile_y2, difficulty_tier
+         FROM render_tasks
+         WHERE tile_group_id = $1
+         ORDER BY task_id
+         FOR UPDATE",
+    )
+    .bind(tile_group_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal_err)?;
 
     let Some(my_idx) = rows.iter().position(|r| r.0 == sub.task_id) else {
         return Err((StatusCode::CONFLICT, "unknown task_id".into()));
     };
-    let (_, my_status, my_assigned_worker, _, _, shader_id, x1, y1, x2, y2) = rows[my_idx].clone();
+    let (_, my_status, my_assigned_worker, _, _, shader_id, x1, y1, x2, y2, difficulty_tier) = rows[my_idx].clone();
 
     if my_status != "ASSIGNED" || my_assigned_worker.as_deref() != Some(sub.worker_wallet.as_str()) {
         return Err((
@@ -473,7 +524,7 @@ pub async fn submit(
                     .await
                     .map_err(internal_err)?;
                 tx.commit().await.map_err(internal_err)?;
-                requeue_fresh_replica_pair(&state, shader_id, (x1, y1, x2, y2)).await?;
+                requeue_fresh_replica_pair(&state, shader_id, (x1, y1, x2, y2), difficulty_tier).await?;
             }
         }
     }
@@ -542,11 +593,11 @@ async fn touch_worker(state: &AppState, wallet: &str) -> Result<(), sqlx::Error>
 /// passed reverts to QUEUED and jumps to the front of the Redis buffer.
 /// Run on an interval from main.rs.
 pub async fn reap_timed_out_tasks(state: &AppState) -> anyhow::Result<()> {
-    let expired: Vec<(Uuid,)> = sqlx::query_as(
+    let expired: Vec<(Uuid, i16)> = sqlx::query_as(
         "UPDATE render_tasks
          SET status = 'QUEUED', assigned_worker = NULL, timeout_clock = NULL
          WHERE status = 'ASSIGNED' AND timeout_clock < now()
-         RETURNING task_id",
+         RETURNING task_id, difficulty_tier",
     )
     .fetch_all(&state.db)
     .await?;
@@ -557,8 +608,8 @@ pub async fn reap_timed_out_tasks(state: &AppState) -> anyhow::Result<()> {
 
     tracing::warn!(count = expired.len(), "requeuing timed-out render_tasks");
     let mut redis_conn = state.redis.clone();
-    for (task_id,) in expired {
-        redis_queue::requeue_at_front(&mut redis_conn, task_id).await?;
+    for (task_id, difficulty_tier) in expired {
+        redis_queue::requeue_at_front(&mut redis_conn, task_id, difficulty_tier).await?;
     }
     Ok(())
 }

@@ -114,13 +114,21 @@ pub async fn upload(
     // §2 A4: "same tile routed to two independent random workers" — insert
     // two replica rows per tile, sharing a tile_group_id, so A4's consensus
     // check has a sibling to compare against.
-    let mut task_ids = Vec::with_capacity(manifest.tiles.len() * 2);
+    let mut task_ids: Vec<(Uuid, i16)> = Vec::with_capacity(manifest.tiles.len() * 2);
     for tile in &manifest.tiles {
         let tile_group_id = Uuid::new_v4();
+        // §7.5 tiered routing: tile pixel area * shader complexity, not
+        // the image's overall resolution — a 256x256 tile costs the same
+        // GPU time whether it's cut from a 2048x2048 image or a
+        // 16384x16384 one, so that's what should decide which workers
+        // can take it.
+        let tile_area = ((tile.x2 - tile.x1) as f64) * ((tile.y2 - tile.y1) as f64);
+        let difficulty_tier = difficulty_tier_for(tile_area * manifest.shader_complexity_estimate);
         for _ in 0..2 {
             let (task_id,): (Uuid,) = sqlx::query_as(
-                "INSERT INTO render_tasks (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status, tile_group_id)
-                 VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6) RETURNING task_id",
+                "INSERT INTO render_tasks
+                    (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status, tile_group_id, difficulty_tier)
+                 VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7) RETURNING task_id",
             )
             .bind(shader_id)
             .bind(tile.x1)
@@ -128,10 +136,11 @@ pub async fn upload(
             .bind(tile.x2)
             .bind(tile.y2)
             .bind(tile_group_id)
+            .bind(difficulty_tier)
             .fetch_one(&mut *tx)
             .await
             .map_err(internal_err)?;
-            task_ids.push(task_id);
+            task_ids.push((task_id, difficulty_tier));
         }
     }
 
@@ -156,8 +165,8 @@ pub async fn upload(
     // Postgres is system of record (already committed above); Redis is the
     // fast-poll queue layered on top.
     let mut redis_conn = state.redis.clone();
-    for task_id in &task_ids {
-        redis_queue::push_task(&mut redis_conn, *task_id)
+    for (task_id, difficulty_tier) in &task_ids {
+        redis_queue::push_task(&mut redis_conn, *task_id, *difficulty_tier)
             .await
             .map_err(internal_err)?;
     }
@@ -165,8 +174,26 @@ pub async fn upload(
     Ok(Json(UploadResponse {
         folder_id,
         shader_id,
-        task_ids,
+        task_ids: task_ids.into_iter().map(|(id, _)| id).collect(),
     }))
+}
+
+/// Coarse difficulty bucket for a single tile (§7.5) — tile pixel area
+/// times the shader's complexity estimate approximates real per-tile
+/// raymarch cost, independent of the image's overall resolution. Uses its
+/// own thresholds rather than reusing worker.rs's `capability_tier_for` —
+/// that buckets an arbitrary benchmark_score scale, a different unit
+/// entirely, and reusing its thresholds here would put virtually every
+/// real upload in the top tier by accident. Calibrated so today's real
+/// default (a 256px tile, complexity 1) lands solidly in tier 1.
+fn difficulty_tier_for(tile_area_x_complexity: f64) -> i16 {
+    if tile_area_x_complexity >= 5_000_000.0 {
+        3
+    } else if tile_area_x_complexity >= 100_000.0 {
+        2
+    } else {
+        1
+    }
 }
 
 async fn check_rate_limit(

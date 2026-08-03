@@ -263,8 +263,8 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
 /// is what "burn the pending royalty" means when nothing was pre-funded to
 /// begin with) and blacklist the creator wallet.
 pub async fn handle_task_failure(state: &AppState, task_id: Uuid) -> Result<(), (StatusCode, String)> {
-    let row: Option<(Uuid, Uuid, i32, i32, i32, i32)> = sqlx::query_as(
-        "SELECT sp.folder_id, rt.shader_id, rt.tile_x1, rt.tile_y1, rt.tile_x2, rt.tile_y2
+    let row: Option<(Uuid, Uuid, i32, i32, i32, i32, i16)> = sqlx::query_as(
+        "SELECT sp.folder_id, rt.shader_id, rt.tile_x1, rt.tile_y1, rt.tile_x2, rt.tile_y2, rt.difficulty_tier
          FROM render_tasks rt
          JOIN shaders_pool sp ON sp.shader_id = rt.shader_id
          WHERE rt.task_id = $1",
@@ -274,7 +274,7 @@ pub async fn handle_task_failure(state: &AppState, task_id: Uuid) -> Result<(), 
     .await
     .map_err(internal_err)?;
 
-    let Some((folder_id, shader_id, x1, y1, x2, y2)) = row else {
+    let Some((folder_id, shader_id, x1, y1, x2, y2, difficulty_tier)) = row else {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed task has no folder (data integrity)".into(),
@@ -324,7 +324,7 @@ pub async fn handle_task_failure(state: &AppState, task_id: Uuid) -> Result<(), 
             );
         }
     } else {
-        crate::routes::worker::requeue_fresh_replica_pair(state, shader_id, (x1, y1, x2, y2)).await?;
+        crate::routes::worker::requeue_fresh_replica_pair(state, shader_id, (x1, y1, x2, y2), difficulty_tier).await?;
     }
 
     Ok(())

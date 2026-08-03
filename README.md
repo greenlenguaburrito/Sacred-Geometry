@@ -308,6 +308,36 @@ entirely with real signatures; the folder settles `SETTLED` with the
 exact expected `V_total` split, and `gpu_share_ledger` shows both workers
 credited identically per tile (a clean `Match` consensus, not a tiebreak).
 
+### Wallet-to-wallet transfer (`chain::transfer`, `wallet-cli send`)
+
+Everything above was earn-only: `chain::settle()` mints, nothing moved
+Fruit between two wallets — no way to pay someone directly, or consolidate
+multiple wallets you control. `chain::transfer(db, from, to, amount)`
+closes that: an atomic debit+credit in one Postgres transaction (the debit
+is a single conditional `UPDATE ... WHERE balance >= amount`, not a
+read-then-write, so two concurrent sends from the same wallet can't both
+read a stale balance and jointly overdraw it), exposed as
+`POST /wallet/transfer` (signed, same as every other funds-adjacent
+endpoint) and `wallet-cli send --key <path> --to <address> --amount
+<fruit>`.
+
+Deliberately **not** a distributed/gossiped ledger with proof-of-work
+confirmation — that mechanism exists in systems like Bitcoin to resolve
+disputes among untrusted parties competing to write conflicting history.
+This network doesn't have that problem: Postgres is already the single
+authoritative ledger (the same way it already is for payout settlement),
+so a transfer is correct and final the instant the transaction commits.
+A real multi-node distributed ledger is the "own chain vs. bridge"
+question the master plan already leaves open as a separate, much larger
+project — not something to fold into a basic send feature.
+
+Verified live: insufficient balance and self-transfer are both rejected
+with `400` and a clear message; a tampered signature is rejected `401`;
+a real transfer moves the exact amount (sender/receiver balances checked
+via `wallet-cli balance` before and after), and `token_transactions` shows
+the paired `-amount`/`+amount` rows with `transfer:to:`/`transfer:from:`
+reasons.
+
 ## Known simplifications (read before extending)
 
 - **Real client-side signing now exists** (`chain/wallet-cli` + `--wallet-key`

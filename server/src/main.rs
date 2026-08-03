@@ -67,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/worker/stake", post(routes::stake::stake_handler))
         .route("/worker/unstake", post(routes::stake::unstake_handler))
         .route("/wallet/:address/balance", get(routes::wallet::balance))
+        .route("/wallet/transfer", post(routes::wallet::transfer))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 

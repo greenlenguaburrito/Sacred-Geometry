@@ -139,3 +139,16 @@ pub struct UnstakeRequest {
     pub signature: String,
     pub client_version: String,
 }
+
+/// Wallet-to-wallet transfer within this network's own ledger (not a
+/// bridge/external chain -- see chain/README.md). `amount` is a decimal
+/// string, same reasoning as StakeRequest.
+#[derive(Debug, Deserialize)]
+pub struct TransferRequest {
+    pub wallet_address: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+    pub to_address: String,
+    pub amount: String,
+}

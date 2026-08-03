@@ -87,6 +87,43 @@ fn cmd_balance(key_path: &Path, host: &str, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+// Reads the response body out of either a successful ureq::Response or an
+// ureq::Error::Status -- a 400 (e.g. "insufficient balance") is a normal,
+// expected outcome to report clearly, not just an opaque request failure.
+fn body_of(result: Result<ureq::Response, ureq::Error>) -> Result<String, String> {
+    match result {
+        Ok(resp) => resp.into_string().map_err(|e| format!("bad response body: {e}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("server rejected the request (HTTP {code}): {body}"))
+        }
+        Err(e) => Err(format!("request failed: {e}")),
+    }
+}
+
+fn cmd_send(key_path: &Path, to: &str, amount: &str, host: &str, port: u16) -> Result<(), String> {
+    let signing_key = load_key(key_path)?;
+    let address = derive_wallet_address(&signing_key.verifying_key());
+    // §3 routes/wallet.rs::transfer signs over "transfer:{to_address}:{amount}".
+    let message = format!("transfer:{to}:{amount}");
+    let signature = signing_key.sign(message.as_bytes());
+
+    let body = serde_json::json!({
+        "wallet_address": address,
+        "public_key_hex": hex::encode(signing_key.verifying_key().as_bytes()),
+        "signature": hex::encode(signature.to_bytes()),
+        "client_version": "0.1.0",
+        "to_address": to,
+        "amount": amount,
+    });
+
+    let url = format!("http://{host}:{port}/wallet/transfer");
+    let result = ureq::post(&url).set("Content-Type", "application/json").send_string(&body.to_string());
+    body_of(result)?;
+    println!("wallet-cli: sent {amount} Fruit from {address} to {to}");
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!("wallet-cli: self-custodial ed25519 wallet for this render pool network");
     eprintln!();
@@ -99,6 +136,7 @@ fn print_usage() {
     eprintln!("                                                        which blows past a command-line argument's length");
     eprintln!("                                                        limit for anything but a tiny tile)");
     eprintln!("  wallet-cli balance --key <path> [--host <host>] [--port <port>]");
+    eprintln!("  wallet-cli send --key <path> --to <address> --amount <fruit> [--host <host>] [--port <port>]");
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -144,6 +182,14 @@ fn main() -> ExitCode {
                 cmd_balance(Path::new(key), host, port)
             }
             None => Err("balance requires --key <path>".into()),
+        },
+        "send" => match (flag(rest, "--key"), flag(rest, "--to"), flag(rest, "--amount")) {
+            (Some(key), Some(to), Some(amount)) => {
+                let host = flag(rest, "--host").unwrap_or("127.0.0.1");
+                let port: u16 = flag(rest, "--port").unwrap_or("8080").parse().unwrap_or(8080);
+                cmd_send(Path::new(key), to, amount, host, port)
+            }
+            _ => Err("send requires --key <path> --to <address> --amount <fruit>".into()),
         },
         other => Err(format!("unknown command '{other}'")),
     };

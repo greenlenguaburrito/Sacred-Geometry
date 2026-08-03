@@ -20,7 +20,10 @@
 // see server/src/auth.rs's RENDER_POOL_AUTH_DEV_MODE doc comment for why).
 // Run the server with RENDER_POOL_AUTH_DEV_MODE=1 for this client to work.
 
-#include "fixed_test_shader.h"
+// wallet_id.h pulls in <windows.h>, which #defines min/max macros that
+// collide with std::min below unless this is set first.
+#define NOMINMAX
+
 #include "sdf_genome.h"
 #include "shader_harness.h"
 #include "spirv_compile.h"
@@ -28,6 +31,7 @@
 #include "http_client.h"
 #include "wallet_id.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -46,40 +50,50 @@ std::wstring to_wstring_ascii(const std::string& s) {
     return std::wstring(s.begin(), s.end());
 }
 
-std::string build_tiles_json() {
-    using namespace fixed_test_shader;
-    const int tile_w = kResolutionWidth / kTileGridCols;
-    const int tile_h = kResolutionHeight / kTileGridRows;
-
+// Slices an arbitrary resolution into tileSize x tileSize tiles, ceiling-
+// dividing so a resolution that doesn't divide evenly still gets full
+// coverage (the last row/column of tiles is just clipped to the real
+// width/height instead of overshooting it).
+std::string build_tiles_json(int width, int height, int tileSize) {
     std::ostringstream j;
     j << "[";
     bool first = true;
-    for (int row = 0; row < kTileGridRows; row++) {
-        for (int col = 0; col < kTileGridCols; col++) {
+    for (int y1 = 0; y1 < height; y1 += tileSize) {
+        int y2 = std::min(y1 + tileSize, height);
+        for (int x1 = 0; x1 < width; x1 += tileSize) {
+            int x2 = std::min(x1 + tileSize, width);
             if (!first) j << ",";
             first = false;
-            int x1 = col * tile_w;
-            int y1 = row * tile_h;
-            j << "{\"x1\":" << x1 << ",\"y1\":" << y1 << ",\"x2\":" << (x1 + tile_w) << ",\"y2\":" << (y1 + tile_h)
-              << "}";
+            j << "{\"x1\":" << x1 << ",\"y1\":" << y1 << ",\"x2\":" << x2 << ",\"y2\":" << y2 << "}";
         }
     }
     j << "]";
     return j.str();
 }
 
-std::string build_manifest_json(const std::string& wallet_address, const std::string& glslSource) {
-    using namespace fixed_test_shader;
+// shader_complexity_estimate is meant to track real per-pixel raymarch
+// cost — each generated SDF node is one more distance-function evaluation
+// per ray step, so node count is a direct (if rough) proxy, rather than
+// the flat 1.0 this used to send regardless of tree size. Clamped
+// defensively against the server's own cap
+// (config.rs::max_shader_complexity_estimate) so a pathological mutation
+// gets its estimate capped rather than rejected outright.
+double complexity_estimate_for(int nodeCount) {
+    return std::min(static_cast<double>(nodeCount), 100.0);
+}
+
+std::string build_manifest_json(const std::string& wallet_address, const std::string& glslSource, int width,
+                                 int height, int tileSize, double complexityEstimate) {
     std::ostringstream j;
     j << "{"
       << "\"wallet_address\":\"" << wallet_address << "\","
       << "\"public_key_hex\":\"\","
       << "\"signature\":\"\","
       << "\"client_version\":\"0.1.0\","
-      << "\"resolution_width\":" << kResolutionWidth << ","
-      << "\"resolution_height\":" << kResolutionHeight << ","
-      << "\"tiles\":" << build_tiles_json() << ","
-      << "\"shader_complexity_estimate\":1.0,"
+      << "\"resolution_width\":" << width << ","
+      << "\"resolution_height\":" << height << ","
+      << "\"tiles\":" << build_tiles_json(width, height, tileSize) << ","
+      << "\"shader_complexity_estimate\":" << complexityEstimate << ","
       << "\"glsl_source\":\"" << json_min::escape(glslSource) << "\""
       << "}";
     return j.str();
@@ -122,7 +136,8 @@ private:
     bool closed_ = false;
 };
 
-void generator_thread_main(UploadQueue& queue, const std::string& wallet_address, int count, unsigned int seed) {
+void generator_thread_main(UploadQueue& queue, const std::string& wallet_address, int count, unsigned int seed,
+                            int width, int height, int tileSize) {
     std::mt19937 rng(seed);
     std::unique_ptr<sdf_genome::Node> genome = sdf_genome::random_tree(rng, 2);
 
@@ -141,9 +156,12 @@ void generator_thread_main(UploadQueue& queue, const std::string& wallet_address
             continue;
         }
 
-        std::cout << "cpu-client: generation " << i << " (" << sdf_genome::count_nodes(genome.get())
-                  << " nodes) compiled clean, queueing for upload\n";
-        queue.push(build_manifest_json(wallet_address, glsl));
+        int nodeCount = sdf_genome::count_nodes(genome.get());
+        double complexity = complexity_estimate_for(nodeCount);
+        std::cout << "cpu-client: generation " << i << " (" << nodeCount
+                  << " nodes, complexity " << complexity << ") compiled clean, queueing for upload at "
+                  << width << "x" << height << "\n";
+        queue.push(build_manifest_json(wallet_address, glsl, width, height, tileSize, complexity));
 
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
@@ -170,6 +188,15 @@ int main(int argc, char** argv) {
     std::string wallet_address = wallet_id::generate_default_wallet_address();
     int count = 5;
     unsigned int seed = std::random_device{}();
+    // Defaults stay modest so a plain run doesn't accidentally queue a
+    // 4096-tile max-resolution job on someone's dev machine. Pass
+    // --width/--height 16384 to actually hit the server's real ceiling
+    // (config.rs::max_resolution_dimension); --tile-size controls how
+    // finely that gets sliced for distribution (payout no longer depends
+    // on tile count — see payout::create_payout_ledger).
+    int width = 1024;
+    int height = 1024;
+    int tileSize = 256;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string flag = argv[i];
@@ -179,13 +206,22 @@ int main(int argc, char** argv) {
         else if (flag == "--wallet") wallet_address = value;
         else if (flag == "--count") count = std::atoi(value.c_str());
         else if (flag == "--seed") seed = static_cast<unsigned int>(std::strtoul(value.c_str(), nullptr, 10));
+        else if (flag == "--width") width = std::atoi(value.c_str());
+        else if (flag == "--height") height = std::atoi(value.c_str());
+        else if (flag == "--tile-size") tileSize = std::atoi(value.c_str());
+    }
+
+    if (width <= 0 || height <= 0 || tileSize <= 0) {
+        std::cerr << "cpu-client: --width/--height/--tile-size must all be positive\n";
+        return 1;
     }
 
     std::cout << "cpu-client: generating " << count << " shader variants (seed " << seed << ") as wallet "
-              << wallet_address << "...\n";
+              << wallet_address << " at " << width << "x" << height << " (tile size " << tileSize << ")...\n";
 
     UploadQueue queue;
-    std::thread generator(generator_thread_main, std::ref(queue), wallet_address, count, seed);
+    std::thread generator(generator_thread_main, std::ref(queue), wallet_address, count, seed, width, height,
+                           tileSize);
     std::thread uploader(uploader_thread_main, std::ref(queue), host, port);
 
     generator.join();

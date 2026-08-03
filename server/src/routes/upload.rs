@@ -74,21 +74,28 @@ pub async fn upload(
     .await
     .map_err(internal_err)?;
 
-    let mut task_ids = Vec::with_capacity(manifest.tiles.len());
+    // §2 A4: "same tile routed to two independent random workers" — insert
+    // two replica rows per tile, sharing a tile_group_id, so A4's consensus
+    // check has a sibling to compare against.
+    let mut task_ids = Vec::with_capacity(manifest.tiles.len() * 2);
     for tile in &manifest.tiles {
-        let (task_id,): (Uuid,) = sqlx::query_as(
-            "INSERT INTO render_tasks (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status)
-             VALUES ($1, $2, $3, $4, $5, 'QUEUED') RETURNING task_id",
-        )
-        .bind(shader_id)
-        .bind(tile.x1)
-        .bind(tile.y1)
-        .bind(tile.x2)
-        .bind(tile.y2)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(internal_err)?;
-        task_ids.push(task_id);
+        let tile_group_id = Uuid::new_v4();
+        for _ in 0..2 {
+            let (task_id,): (Uuid,) = sqlx::query_as(
+                "INSERT INTO render_tasks (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status, tile_group_id)
+                 VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6) RETURNING task_id",
+            )
+            .bind(shader_id)
+            .bind(tile.x1)
+            .bind(tile.y1)
+            .bind(tile.x2)
+            .bind(tile.y2)
+            .bind(tile_group_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal_err)?;
+            task_ids.push(task_id);
+        }
     }
 
     tx.commit().await.map_err(internal_err)?;

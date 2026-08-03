@@ -13,6 +13,7 @@
 #include "fixed_test_shader.h"
 #include "json_min.h"
 #include "http_client.h"
+#include "wallet_id.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -47,7 +48,10 @@ std::string build_manifest_json(const std::string& wallet_address) {
 int main(int argc, char** argv) {
     std::wstring host = L"127.0.0.1";
     int port = 8080;
-    std::string wallet_address = "0x1111111111111111111111111111111111111111";
+    // Randomized per-process by default (wallet_id.h), same reasoning as
+    // gpu-client: multiple unflagged instances on one machine shouldn't
+    // share an identity (and therefore a §7.7 rate-limit bucket).
+    std::string wallet_address = wallet_id::generate_default_wallet_address();
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string flag = argv[i];

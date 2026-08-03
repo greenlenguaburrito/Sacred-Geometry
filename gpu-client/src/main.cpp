@@ -21,6 +21,7 @@
 #include "json_min.h"
 #include "base64_min.h"
 #include "http_client.h"
+#include "wallet_id.h"
 
 #include <windows.h>
 #include <cmath>
@@ -108,7 +109,12 @@ PixelResult renderPixel(int px, int py, int width, int height) {
 int main(int argc, char** argv) {
     std::wstring host = L"127.0.0.1";
     int port = 8080;
-    std::string wallet_address = "0x2222222222222222222222222222222222222222";
+    // Randomized per-process by default (wallet_id.h) rather than a fixed
+    // literal — running several gpu-client instances unflagged (e.g. one
+    // per physical GPU) must not have them collide on the same worker
+    // identity. Pass --wallet explicitly for a stable, reusable identity
+    // across restarts.
+    std::string wallet_address = wallet_id::generate_default_wallet_address();
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string flag = argv[i];

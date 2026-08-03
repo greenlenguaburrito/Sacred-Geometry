@@ -1,12 +1,18 @@
 //! A4 — GPU worker client server-side counterpart: registration with a
 //! capability probe (§7.5), task poll, and submission.
 //!
-//! Vertical-slice simplification (§6, "one shader, one tile, one worker, no
-//! payout"): submission marks the task SUCCESS directly instead of running
-//! the full two-worker redundant-consensus check in server::verify. That
-//! logic is implemented and unit-tested (server/src/verify/mod.rs) but not
-//! wired in here yet — doing so is the next increment once a second worker
-//! exists to route the duplicate tile to.
+//! Real two-worker redundant consensus (§2 A4) is wired in here: A3
+//! (routes/upload.rs) now inserts two render_task replicas per tile sharing
+//! a `tile_group_id`. The first worker to submit for a tile_group parks its
+//! result in VERIFYING; the second worker's submission triggers the actual
+//! epsilon/step-count comparison (server::verify), with disagreements
+//! resolved by §7.4's reputation-based tiebreak.
+//!
+//! Multi-GPU / multiple-workers-per-operator note: nothing here assumes a
+//! single worker per person or per machine — anyone can run any number of
+//! gpu-client processes (one per GPU, or more), each registering its own
+//! wallet_address and polling independently; `poll()`'s self-collision
+//! guard below is what keeps that safe (see its doc comment).
 
 use axum::{extract::State, http::StatusCode, Json};
 use base64::Engine;
@@ -14,9 +20,13 @@ use chrono::{Duration, Utc};
 use uuid::Uuid;
 
 use crate::models::{TaskAssignment, TaskPollRequest, TaskSubmission, TileBounds, WorkerRegistration};
-use crate::{auth, redis_queue, AppState};
+use crate::{auth, redis_queue, verify, AppState};
 
 const TASK_TIMEOUT_SECS: i64 = 300;
+/// Bounded retry budget for poll()'s self-collision guard (see its doc
+/// comment) — avoids a worker looping forever against a queue that happens
+/// to be dominated by its own already-held sibling tiles.
+const MAX_POLL_ATTEMPTS: u32 = 5;
 
 /// Bucket a raw benchmark score into a capability tier (§7.5). Coarse
 /// on purpose — refine the cutoffs once real benchmark data exists.
@@ -65,6 +75,18 @@ pub async fn register(
     Ok(StatusCode::OK)
 }
 
+/// Poll for a task. Distinct GPUs/processes belonging to the same operator
+/// are expected to register distinct `wallet_address`es (one per worker
+/// identity) and poll independently/concurrently — that's the intended way
+/// to use multiple GPUs, and nothing here serializes across workers.
+///
+/// The one thing that DOES need guarding: a worker (or an operator running
+/// several workers under the same wallet) must never end up holding both
+/// replicas of the same `tile_group_id` — that would make the "redundant"
+/// consensus check meaningless (a worker trivially agreeing with itself).
+/// The UPDATE below enforces that atomically; on a self-collision the task
+/// is put back at the front of the queue for a *different* worker to take,
+/// bounded by MAX_POLL_ATTEMPTS so a poll call can't spin forever.
 pub async fn poll(
     State(state): State<AppState>,
     Json(req): Json<TaskPollRequest>,
@@ -73,47 +95,152 @@ pub async fn poll(
         .map_err(|e| (StatusCode::UPGRADE_REQUIRED, e.to_string()))?;
 
     let mut redis_conn = state.redis.clone();
-    let Some(task_id) = redis_queue::pop_task(&mut redis_conn)
+
+    for _ in 0..MAX_POLL_ATTEMPTS {
+        let Some(task_id) = redis_queue::pop_task(&mut redis_conn).await.map_err(internal_err)? else {
+            return Ok(Json(None));
+        };
+
+        let timeout_at = Utc::now() + Duration::seconds(TASK_TIMEOUT_SECS);
+
+        let row: Option<(Uuid, String, i32, i32, i32, i32)> = sqlx::query_as(
+            "UPDATE render_tasks
+             SET status = 'ASSIGNED', assigned_worker = $1, timeout_clock = $2
+             FROM shaders_pool
+             WHERE render_tasks.task_id = $3
+               AND render_tasks.shader_id = shaders_pool.shader_id
+               AND render_tasks.status = 'QUEUED'
+               AND NOT EXISTS (
+                   SELECT 1 FROM render_tasks sib
+                   WHERE sib.tile_group_id = render_tasks.tile_group_id
+                     AND sib.task_id <> render_tasks.task_id
+                     AND sib.assigned_worker = $1
+               )
+             RETURNING shaders_pool.shader_id, shaders_pool.glsl_source,
+                       render_tasks.tile_x1, render_tasks.tile_y1,
+                       render_tasks.tile_x2, render_tasks.tile_y2",
+        )
+        .bind(&req.wallet_address)
+        .bind(timeout_at)
+        .bind(task_id)
+        .fetch_optional(&state.db)
         .await
-        .map_err(internal_err)?
-    else {
-        return Ok(Json(None));
-    };
+        .map_err(internal_err)?;
 
-    let timeout_at = Utc::now() + Duration::seconds(TASK_TIMEOUT_SECS);
+        if let Some((shader_id, glsl_source, x1, y1, x2, y2)) = row {
+            return Ok(Json(Some(TaskAssignment {
+                task_id,
+                shader_id,
+                glsl_source,
+                tile: TileBounds { x1, y1, x2, y2 },
+                timeout_at,
+            })));
+        }
 
-    let row: Option<(Uuid, String, i32, i32, i32, i32)> = sqlx::query_as(
-        "UPDATE render_tasks
-         SET status = 'ASSIGNED', assigned_worker = $1, timeout_clock = $2
-         FROM shaders_pool
-         WHERE render_tasks.task_id = $3
-           AND render_tasks.shader_id = shaders_pool.shader_id
-           AND render_tasks.status = 'QUEUED'
-         RETURNING shaders_pool.shader_id, shaders_pool.glsl_source,
-                   render_tasks.tile_x1, render_tasks.tile_y1,
-                   render_tasks.tile_x2, render_tasks.tile_y2",
+        // The UPDATE matched nothing — either someone else grabbed task_id
+        // first, or it's this worker's own sibling tile. Only the latter is
+        // worth putting back immediately; the former is just gone.
+        let self_collision: Option<(bool,)> = sqlx::query_as(
+            "SELECT EXISTS (
+                 SELECT 1 FROM render_tasks t
+                 JOIN render_tasks sib ON sib.tile_group_id = t.tile_group_id AND sib.task_id <> t.task_id
+                 WHERE t.task_id = $1 AND t.status = 'QUEUED' AND sib.assigned_worker = $2
+             )",
+        )
+        .bind(task_id)
+        .bind(&req.wallet_address)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(internal_err)?;
+
+        if matches!(self_collision, Some((true,))) {
+            redis_queue::requeue_at_front(&mut redis_conn, task_id)
+                .await
+                .map_err(internal_err)?;
+        }
+    }
+
+    Ok(Json(None))
+}
+
+fn decode_pixels_f32(pixels_base64: &str) -> Result<Vec<f32>, (StatusCode, String)> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pixels_base64)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "pixels_base64 is not valid base64".into()))?;
+    if bytes.len() % 4 != 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "pixel byte length is not a multiple of 4 (expected packed little-endian f32 RGB)".into(),
+        ));
+    }
+    // Little-endian native f32 layout, matching how the C++ clients dump
+    // their pixel buffer (shared/base64_min.h). Both ends are assumed to run
+    // on little-endian hardware — fine for this scaffold, worth revisiting
+    // if a big-endian worker ever shows up.
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
+async fn get_reputation(db: &sqlx::PgPool, wallet: &str) -> Result<f64, sqlx::Error> {
+    let row: Option<(f64,)> =
+        sqlx::query_as("SELECT reputation_score::float8 FROM workers WHERE wallet_address = $1")
+            .bind(wallet)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(|(r,)| r).unwrap_or(1.0))
+}
+
+/// §7.4: reputation is "built from historical consensus agreement rate" —
+/// tracked as a plain agreements/total ratio (not an ad-hoc +/- nudge) so
+/// the number means exactly what the plan says it means. Single atomic
+/// UPDATE to avoid a read-then-write race between concurrent submissions.
+async fn record_consensus_outcome(db: &sqlx::PgPool, wallet: &str, agreed: bool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE workers
+         SET consensus_total = consensus_total + 1,
+             consensus_agreements = consensus_agreements + CASE WHEN $2 THEN 1 ELSE 0 END,
+             reputation_score = (consensus_agreements + CASE WHEN $2 THEN 1 ELSE 0 END)::numeric
+                                 / (consensus_total + 1)::numeric
+         WHERE wallet_address = $1",
     )
-    .bind(&req.wallet_address)
-    .bind(timeout_at)
-    .bind(task_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(internal_err)?;
+    .bind(wallet)
+    .bind(agreed)
+    .execute(db)
+    .await?;
+    Ok(())
+}
 
-    // Task was already picked up / timed-out-and-requeued between the Redis
-    // pop and this UPDATE landing — tell the worker to poll again rather
-    // than erroring.
-    let Some((shader_id, glsl_source, x1, y1, x2, y2)) = row else {
-        return Ok(Json(None));
-    };
-
-    Ok(Json(Some(TaskAssignment {
-        task_id,
-        shader_id,
-        glsl_source,
-        tile: TileBounds { x1, y1, x2, y2 },
-        timeout_at,
-    })))
+/// True tie in the §7.4 reputation tiebreak (most commonly: both workers
+/// still at the default 1.0 score) has no clear signal either way — rather
+/// than pick a side arbitrarily, both submissions are discarded and a fresh
+/// replica pair is queued for the same tile. The plan explicitly flags this
+/// exact case as an open decision (§7.4); this is the documented choice.
+async fn requeue_fresh_replica_pair(
+    state: &AppState,
+    shader_id: Uuid,
+    tile: (i32, i32, i32, i32),
+) -> Result<(), (StatusCode, String)> {
+    let tile_group_id = Uuid::new_v4();
+    let mut redis_conn = state.redis.clone();
+    for _ in 0..2 {
+        let (task_id,): (Uuid,) = sqlx::query_as(
+            "INSERT INTO render_tasks (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status, tile_group_id)
+             VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6) RETURNING task_id",
+        )
+        .bind(shader_id)
+        .bind(tile.0)
+        .bind(tile.1)
+        .bind(tile.2)
+        .bind(tile.3)
+        .bind(tile_group_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(internal_err)?;
+        redis_queue::push_task(&mut redis_conn, task_id).await.map_err(internal_err)?;
+    }
+    Ok(())
 }
 
 pub async fn submit(
@@ -131,39 +258,165 @@ pub async fn submit(
     )
     .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
 
-    base64::engine::general_purpose::STANDARD
-        .decode(&sub.pixels_base64)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "pixels_base64 is not valid base64".into()))?;
+    let my_pixels = decode_pixels_f32(&sub.pixels_base64)?;
 
-    // Vertical-slice consensus stub: single worker, no redundant tile
-    // routing yet, so a well-formed submission from the assigned worker
-    // is accepted directly. See module doc comment.
-    let updated = sqlx::query(
-        "UPDATE render_tasks
-         SET status = 'SUCCESS', step_count = $1
-         WHERE task_id = $2 AND assigned_worker = $3 AND status = 'ASSIGNED'",
+    let task_row: Option<(Uuid, Uuid, i32, i32, i32, i32)> = sqlx::query_as(
+        "SELECT tile_group_id, shader_id, tile_x1, tile_y1, tile_x2, tile_y2
+         FROM render_tasks
+         WHERE task_id = $1 AND assigned_worker = $2 AND status = 'ASSIGNED'",
     )
-    .bind(sub.step_count)
     .bind(sub.task_id)
     .bind(&sub.worker_wallet)
-    .execute(&state.db)
+    .fetch_optional(&state.db)
     .await
     .map_err(internal_err)?;
 
-    if updated.rows_affected() == 0 {
+    let Some((tile_group_id, shader_id, x1, y1, x2, y2)) = task_row else {
         return Err((
             StatusCode::CONFLICT,
             "task is not currently ASSIGNED to this worker (already timed out, submitted, or unknown task_id)".into(),
         ));
-    }
+    };
 
-    sqlx::query("UPDATE workers SET last_seen_at = now() WHERE wallet_address = $1")
-        .bind(&sub.worker_wallet)
+    let sibling: Option<(Uuid, String, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT task_id, status::text, assigned_worker, step_count, pixels_base64
+         FROM render_tasks
+         WHERE tile_group_id = $1 AND task_id <> $2",
+    )
+    .bind(tile_group_id)
+    .bind(sub.task_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(internal_err)?;
+
+    let Some((sibling_task_id, sibling_status, sibling_worker, sibling_step_count, sibling_pixels_b64)) = sibling
+    else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sibling render_task row missing (data integrity)".into(),
+        ));
+    };
+
+    if sibling_status != "VERIFYING" {
+        // First of the pair to submit — park it and wait for the sibling.
+        // If the sibling worker never shows up, the existing timeout reaper
+        // (its row stays ASSIGNED, not VERIFYING) requeues *that* row for a
+        // different worker, which then compares against what's parked here.
+        sqlx::query(
+            "UPDATE render_tasks SET status = 'VERIFYING', step_count = $1, pixels_base64 = $2
+             WHERE task_id = $3 AND status = 'ASSIGNED'",
+        )
+        .bind(sub.step_count)
+        .bind(&sub.pixels_base64)
+        .bind(sub.task_id)
         .execute(&state.db)
         .await
         .map_err(internal_err)?;
 
+        touch_worker(&state, &sub.worker_wallet).await.map_err(internal_err)?;
+        return Ok(StatusCode::ACCEPTED);
+    }
+
+    // Second of the pair — sibling already parked its submission. Run the
+    // real epsilon/step-count comparison.
+    let sibling_worker = sibling_worker
+        .ok_or_else(|| internal_err("sibling row is VERIFYING but has no assigned_worker (data integrity)"))?;
+    let sibling_step_count = sibling_step_count
+        .ok_or_else(|| internal_err("sibling row is VERIFYING but has no step_count (data integrity)"))?;
+    let sibling_pixels_b64 = sibling_pixels_b64
+        .ok_or_else(|| internal_err("sibling row is VERIFYING but has no pixels_base64 (data integrity)"))?;
+    let sibling_pixels = decode_pixels_f32(&sibling_pixels_b64)?;
+
+    let outcome = verify::compare_submissions(
+        &sibling_pixels,
+        sibling_step_count,
+        &my_pixels,
+        sub.step_count,
+        state.config.consensus_epsilon,
+    );
+
+    match outcome {
+        verify::ConsensusResult::Match => {
+            sqlx::query("UPDATE render_tasks SET status = 'SUCCESS', step_count = $1 WHERE task_id = $2")
+                .bind(sub.step_count)
+                .bind(sub.task_id)
+                .execute(&state.db)
+                .await
+                .map_err(internal_err)?;
+            sqlx::query("UPDATE render_tasks SET status = 'SUCCESS' WHERE task_id = $1")
+                .bind(sibling_task_id)
+                .execute(&state.db)
+                .await
+                .map_err(internal_err)?;
+
+            record_consensus_outcome(&state.db, &sub.worker_wallet, true)
+                .await
+                .map_err(internal_err)?;
+            record_consensus_outcome(&state.db, &sibling_worker, true)
+                .await
+                .map_err(internal_err)?;
+        }
+        verify::ConsensusResult::RgbMismatch | verify::ConsensusResult::StepCountMismatch => {
+            let my_rep = get_reputation(&state.db, &sub.worker_wallet).await.map_err(internal_err)?;
+            let their_rep = get_reputation(&state.db, &sibling_worker).await.map_err(internal_err)?;
+
+            if my_rep > their_rep {
+                sqlx::query("UPDATE render_tasks SET status = 'SUCCESS', step_count = $1 WHERE task_id = $2")
+                    .bind(sub.step_count)
+                    .bind(sub.task_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(internal_err)?;
+                sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1")
+                    .bind(sibling_task_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(internal_err)?;
+                record_consensus_outcome(&state.db, &sub.worker_wallet, true)
+                    .await
+                    .map_err(internal_err)?;
+                record_consensus_outcome(&state.db, &sibling_worker, false)
+                    .await
+                    .map_err(internal_err)?;
+            } else if their_rep > my_rep {
+                sqlx::query("UPDATE render_tasks SET status = 'SUCCESS' WHERE task_id = $1")
+                    .bind(sibling_task_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(internal_err)?;
+                sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1")
+                    .bind(sub.task_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(internal_err)?;
+                record_consensus_outcome(&state.db, &sibling_worker, true)
+                    .await
+                    .map_err(internal_err)?;
+                record_consensus_outcome(&state.db, &sub.worker_wallet, false)
+                    .await
+                    .map_err(internal_err)?;
+            } else {
+                sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1 OR task_id = $2")
+                    .bind(sub.task_id)
+                    .bind(sibling_task_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(internal_err)?;
+                requeue_fresh_replica_pair(&state, shader_id, (x1, y1, x2, y2)).await?;
+            }
+        }
+    }
+
+    touch_worker(&state, &sub.worker_wallet).await.map_err(internal_err)?;
     Ok(StatusCode::OK)
+}
+
+async fn touch_worker(state: &AppState, wallet: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE workers SET last_seen_at = now() WHERE wallet_address = $1")
+        .bind(wallet)
+        .execute(&state.db)
+        .await?;
+    Ok(())
 }
 
 /// A4's timeout/failover daemon: any ASSIGNED task whose timeout_clock has

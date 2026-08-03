@@ -1,10 +1,10 @@
 # Procedural 3D Render Pool Network — Track A scaffold
 
 Implements the starting point `master_plan_1.md` §2/§6 recommends: A1 (core
-server) plus a minimal vertical slice of A2/A3/A4 — one shader, one tile,
-one worker, no payout — to validate the queue → render → verify loop
-end-to-end before the economic layer (A5+) or Track B (token/hardware) are
-built.
+server) plus a vertical slice of A2/A3/A4 to validate the queue → render →
+verify loop end-to-end before the economic layer (A5+) or Track B
+(token/hardware) are built. A4 now runs real two-worker redundant consensus
+(see below) rather than trusting a lone worker's submission.
 
 ## What's here
 
@@ -12,10 +12,34 @@ built.
 |---|---|
 | A1 — core server skeleton | Built: axum REST API, Postgres + Redis wiring, health check, version-check, governance config (§7.9) |
 | A2 — CPU architect client | Scaffolded: fixed test shader only (no real evolutionary generator yet), packages + uploads one job folder |
-| A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist, Redis queue push |
-| A4 — GPU worker + verify | Built (single-worker slice): register/poll/submit, timeout/failover reaper. Two-worker epsilon/step-count consensus (`server/src/verify`) is implemented and unit-tested but **not wired in** — no second worker to route to yet |
+| A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
+| A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily) |
 | A5 (payout), A6 (stitch/curation), A7 (gallery) | Not built |
 | Track B (token, hardware appliance) | Not built — B1's wallet/address format is still a placeholder (see below) |
+
+### Multiple GPUs / multiple workers per operator
+
+Nothing in this design assumes one worker per person or per machine — run
+as many `gpu-client` processes as you have GPUs (or more), each is an
+independent poller. Two things make that safe:
+
+- **Distinct identities by default.** Each client generates a random
+  per-process placeholder wallet address (`shared/wallet_id.h`) unless you
+  pass `--wallet` explicitly. Two unflagged instances launched on the same
+  machine will not collide on identity (or share a §7.7 rate-limit bucket,
+  for cpu-client).
+- **Self-collision guard.** `server/src/routes/worker.rs::poll` will never
+  let one wallet_address hold both replicas of the same `tile_group_id` —
+  that would make "redundant consensus" meaningless, since a worker would
+  just be agreeing with itself. If a worker's poll would land on its own
+  sibling tile, the task is put back at the front of the queue for a
+  *different* worker instead (bounded retry, `MAX_POLL_ATTEMPTS`).
+
+Worth flagging, not fixed here: nothing currently stops one **operator**
+from running two processes under two *different* wallet addresses and
+having them collude on a tile they both control — the self-collision guard
+only catches a shared wallet, not shared ownership. Real Sybil resistance
+for that is §7.2 (stake + slash), not built yet.
 
 ## Known simplifications (read before extending)
 
@@ -71,10 +95,14 @@ cd cpu-client && cmake -B build && cmake --build build && build/Debug/cpu-client
 cd gpu-client && cmake -B build && cmake --build build && build/Debug/gpu-client.exe
 ```
 
-`cpu-client` uploads the one fixed shader as a single tile and exits.
-`gpu-client` registers, then polls/renders/submits in a loop until 30
-consecutive empty polls. Watch the server logs (`tracing`) to see the
-task move `QUEUED → ASSIGNED → SUCCESS`.
+`cpu-client` uploads the one fixed shader as a single tile (queueing **two**
+render_task replicas server-side) and exits. Run `gpu-client` **twice**
+(two terminals, no `--wallet` needed — each gets its own random identity)
+to see the real consensus path: first instance's submission parks in
+`VERIFYING`, second instance's submission triggers the epsilon/step-count
+compare, both tasks land on `SUCCESS`. Run it only once and the second
+replica just sits `QUEUED` forever, waiting for a peer — that's expected,
+not a bug. Watch the server logs (`tracing`) to see it all happen.
 
 ## Repo layout
 
@@ -82,9 +110,9 @@ Matches `master_plan_1.md` §5:
 
 ```
 /server            Rust (Tokio/axum) API gateway, queue mgmt
-/server/verify      consensus + epsilon comparison logic (built, not yet wired in)
+/server/verify      consensus + epsilon comparison logic (built and wired into A4 submit)
 /shared/schema      SQL migrations (sqlx-managed)
-/shared             cross-client C++ headers (fixed test shader, JSON/base64/HTTP helpers)
+/shared             cross-client C++ headers (fixed test shader, JSON/base64/HTTP/wallet-id helpers)
 /cpu-client         C++: shader packager + uploader (scaffold)
 /gpu-client         C++: software raymarcher + task poller (scaffold)
 /gallery, /chain, /appliance   placeholders — not started (A7, Track B)
@@ -95,6 +123,8 @@ Matches `master_plan_1.md` §5:
 1. Wire a real C++ crypto library into both clients; retire
    `RENDER_POOL_AUTH_DEV_MODE`.
 2. A2's real evolutionary GLSL generator + multi-tile slicer.
-3. A second GPU worker + wire `server/src/verify` into the submit path for
-   real redundant consensus.
-4. A5 payout ledger, once B1 has at least a stub settlement interface.
+3. A5 payout ledger, once B1 has at least a stub settlement interface —
+   `gpu_share_ledger`'s `Shares_Credit` should read naturally off the
+   `step_count` already recorded per SUCCESS task.
+4. §7.2 stake + slash, to close the "same operator, two wallets" collusion
+   gap noted above.

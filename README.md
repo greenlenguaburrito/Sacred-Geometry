@@ -15,6 +15,7 @@ verify loop end-to-end before the economic layer (A5+) or Track B
 | A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
 | A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily). **Real GPU execution, verified end-to-end**: `gpu-client --engine vulkan` (default) compiles whatever GLSL the server assigns to SPIR-V and runs it as a genuine headless Vulkan compute shader on real GPU hardware (AMD Radeon RX 570) — two independent `gpu-client` processes rendered all 16 tiles of a 64x64 grid, agreed exactly on RGB + step count for every one, and all 32 render_tasks reached `SUCCESS` with zero disputes |
 | A5 — payout ledger | **Built and verified against real render runs**: `V_total = tiles * resolution_area * shader_complexity` split into architect royalty and GPU pool at upload time (`payout::create_payout_ledger`); GPU shares accumulate per verified tile using its `step_count`; folder settlement is an atomic OPEN->PROCESSING claim (no polling loop) once every tile has a SUCCESS; junk-folder penalty (>=50% of a folder's render_tasks FAILED -> `DISPUTED` + blacklist) fed by a real `/worker/report-failure` endpoint, not just timeout guessing. Runs against `server/src/chain.rs`, a minimal internal B1 stub (mint-on-settle, no pre-mine, per §7.1) — real Track B settlement is still not built |
+| §7.2 — stake + slash | **Built and verified end-to-end**: opt-in staking (`server/src/stake.rs`), strikes-based slashing tied to §7.4's reputation tiebreak (3 lost tiebreaks -> 20% of stake burned, config-driven), an unstake cooldown before withdrawal finalizes, and an uptime reward held back from each folder's GPU pool and split among currently-active staked workers. Closes the "same operator, two wallets colluding" gap flagged above — real value is now at risk for a wallet that repeatedly loses consensus disputes |
 | A6 (stitch/curation), A7 (gallery) | Not built |
 | Track B (token, hardware appliance) | Not built beyond A5's internal stub ledger (`server/src/chain.rs`) — B1's real wallet/address format and chain design are still placeholders (see below) |
 
@@ -36,11 +37,11 @@ independent poller. Two things make that safe:
   sibling tile, the task is put back at the front of the queue for a
   *different* worker instead (bounded retry, `MAX_POLL_ATTEMPTS`).
 
-Worth flagging, not fixed here: nothing currently stops one **operator**
-from running two processes under two *different* wallet addresses and
-having them collude on a tile they both control — the self-collision guard
-only catches a shared wallet, not shared ownership. Real Sybil resistance
-for that is §7.2 (stake + slash), not built yet.
+Worth flagging, not fully closed by stake + slash either: colluding two
+wallets only gets *expensive* once both are meaningfully staked (per-strike
+slashing needs 3 confirmed losses, and staking is opt-in) — it doesn't make
+collusion impossible, just costly enough that it stops being an obviously
+free attack. See the §7.2 section below for what's actually built.
 
 ### A2's evolutionary generator
 
@@ -127,6 +128,52 @@ and reported one failure (12.5% — below threshold) — that render_task went
 `OPEN`. And on the happy path: two real render runs settled correctly —
 royalty and GPU-reward amounts in `token_balances` matched the expected
 `V_total` split exactly.
+
+### §7.2 stake + slash
+
+`server/src/stake.rs`, wired into `worker.rs`'s tiebreak branches and
+`payout/mod.rs`'s settlement. Staking is opt-in rather than a participation
+gate — a brand-new worker has zero balance (tokens are minted, not
+pre-mined), so requiring stake up front would make cold start impossible.
+Unstaked workers still participate normally under the existing §7.4
+reputation tiebreak; staking additionally buys uptime-reward eligibility
+and puts real value at risk.
+
+- **`POST /worker/stake`** moves `amount` from `token_balances` into
+  `worker_stakes` (re-staking while `UNSTAKING` cancels the pending
+  unstake). **`POST /worker/unstake`** starts a cooldown
+  (`unstake_cooldown_secs`, governance config) — the stake stays slashable
+  the whole time, only exempt once the cooldown elapses and a background
+  reaper (30s interval, same pattern as A4's timeout reaper) finalizes the
+  withdrawal.
+- **Slashing is strikes-based, not single-failure**: §7.2 itself argues a
+  lone lost tiebreak can't be told apart from ordinary hardware flakiness.
+  `slash_strikes` increments on every lost tiebreak while staked; at
+  `slash_strike_threshold` (default 3), `slash_fraction` (default 20%) of
+  the stake burns and strikes reset to 0. Burning = the amount simply never
+  comes back out of `worker_stakes` — no transaction needed for an absence.
+- **Uptime rewards** are `uptime_reward_share` (default 5%) held back from
+  each folder's `gpu_pool_value` *before* the render-share split, then
+  divided evenly among workers that are both staked (>= `min_stake_amount`)
+  and recently active (`last_seen_at` within 5 minutes) at settlement time.
+  This is a simple presence proxy, not a real heartbeat/uptime-tracking
+  system — the plan doesn't fully resolve how uptime should be measured
+  either. If nobody qualifies in a given round, that round's uptime pool is
+  just never minted (not carried over).
+- **Placeholder numbers, flagged as such in code**: `min_stake_amount`,
+  `slash_fraction`, and the strike threshold are round numbers to make the
+  mechanism testable — §7.2 explicitly says the real amount needs modeling
+  against expected per-task payout, not done here.
+
+**Verified for real, the whole cycle**: staked 2000 Seed for a real
+worker with earned balance; manufactured three decisive tiebreak losses
+against a fixed higher-reputation opponent (by directly assigning known
+sibling task pairs and submitting deliberately mismatched pixel data) —
+strikes went 1, 2, then the 3rd correctly burned 400 (20% of 2000,
+staked_amount 2000 -> 1600) and reset to 0. Requested an unstake, backdated
+`unstake_requested_at` past the cooldown, and confirmed the background
+reaper finalized it — `status` -> `WITHDRAWN`, exactly 1600 credited back
+to `token_balances`, a matching `token_transactions` row.
 
 ## Known simplifications (read before extending)
 
@@ -247,6 +294,7 @@ Matches `master_plan_1.md` §5:
 /server            Rust (Tokio/axum) API gateway, queue mgmt
 /server/verify      consensus + epsilon comparison logic (built and wired into A4 submit)
 /server/payout      A5 PPS payout ledger + junk-folder penalty (built)
+/server/stake.rs    §7.2 stake + slash (built)
 /server/chain.rs    B1 stub settlement ledger (mint-on-settle) — internal only, not real Track B
 /shared/schema      SQL migrations (sqlx-managed)
 /shared             cross-client C++ headers: fixed test shader, JSON/base64/HTTP/wallet-id
@@ -262,19 +310,19 @@ Matches `master_plan_1.md` §5:
 
 ## Next steps, roughly in order
 
-1. §7.2 stake + slash, to close the "same operator, two wallets" collusion
-   gap noted above — the natural next layer on top of A5's ledger and A4's
-   reputation tracking, both now real.
-2. Wire a real C++ crypto library into both clients; retire
+1. Wire a real C++ crypto library into both clients; retire
    `RENDER_POOL_AUTH_DEV_MODE`. (Decided: a self-custodial wallet CLI, not
    an approval-relay app — see the collusion/custody discussion this
    session. Deferred for now.)
-3. Performance follow-up now that correctness is proven: cache compiled
+2. Performance follow-up now that correctness is proven: cache compiled
    pipelines per distinct `glsl_source` instead of recompiling/rebuilding
    on every single tile (`vulkan_compute.h`'s doc comment flags this), and
    move output buffers to device-local memory with an explicit copy — this
    matters more now that shaders actually vary and can't share one cached
    pipeline across an entire run.
-4. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
+3. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
    for organic joins) now that the mutation/codegen/self-validation
    scaffolding is proven out.
+4. Model real numbers for `min_stake_amount`/`slash_fraction` against
+   expected per-task payout — §7.2's placeholders are testable, not
+   calibrated.

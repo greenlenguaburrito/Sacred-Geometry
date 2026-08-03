@@ -169,6 +169,13 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
         .await
         .map_err(internal_err)?;
 
+    // §7.2: a slice of the pool is held back for uptime rewards before the
+    // remainder is split by render share — "held-back percentage of the
+    // GPU pool" per the plan, rather than a wholly separate emission.
+    let gpu_pool_value_f64: f64 = gpu_pool_value.to_string().parse().unwrap_or(0.0);
+    let uptime_pool_value = gpu_pool_value_f64 * state.config.uptime_reward_share;
+    let render_pool_value = gpu_pool_value_f64 - uptime_pool_value;
+
     let shares: Vec<(String, i64)> = sqlx::query_as(
         "SELECT gpu_worker_address, SUM(valid_shares_contributed)::bigint
          FROM gpu_share_ledger WHERE payout_id = $1 GROUP BY gpu_worker_address",
@@ -180,13 +187,43 @@ async fn maybe_settle_folder(state: &AppState, folder_id: Uuid, payout_id: Uuid)
 
     let total_shares: i64 = shares.iter().map(|(_, s)| *s).sum();
     if total_shares > 0 {
-        let gpu_pool_value_f64: f64 = gpu_pool_value.to_string().parse().unwrap_or(0.0);
         for (worker, worker_shares) in shares {
             let fraction = worker_shares as f64 / total_shares as f64;
-            let amount = to_bigdecimal(gpu_pool_value_f64 * fraction)?;
+            let amount = to_bigdecimal(render_pool_value * fraction)?;
             chain::settle(&state.db, &worker, &amount, "gpu_render_reward")
                 .await
                 .map_err(internal_err)?;
+        }
+    }
+
+    // Uptime rewards go to whichever staked workers are currently active —
+    // a simple presence proxy (recent last_seen_at), not a real
+    // heartbeat/uptime-tracking system; the plan doesn't fully resolve how
+    // "uptime" should be measured either. If nobody currently qualifies,
+    // this round's uptime_pool_value is simply never minted (not carried
+    // over to the next folder) — a known simplification.
+    if uptime_pool_value > 0.0 {
+        let eligible: Vec<(String,)> = sqlx::query_as(
+            "SELECT ws.wallet_address
+             FROM worker_stakes ws
+             JOIN workers w ON w.wallet_address = ws.wallet_address
+             WHERE ws.status IN ('ACTIVE', 'UNSTAKING')
+               AND ws.staked_amount >= $1
+               AND w.last_seen_at > now() - interval '5 minutes'",
+        )
+        .bind(to_bigdecimal(state.config.min_stake_amount)?)
+        .fetch_all(&state.db)
+        .await
+        .map_err(internal_err)?;
+
+        if !eligible.is_empty() {
+            let per_worker = uptime_pool_value / eligible.len() as f64;
+            for (worker,) in eligible {
+                let amount = to_bigdecimal(per_worker)?;
+                chain::settle(&state.db, &worker, &amount, "uptime_reward")
+                    .await
+                    .map_err(internal_err)?;
+            }
         }
     }
 

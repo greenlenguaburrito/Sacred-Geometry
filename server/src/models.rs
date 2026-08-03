@@ -120,3 +120,22 @@ pub struct TaskFailureReport {
     pub client_version: String,
     pub error_message: String,
 }
+
+/// §7.2 stake request. `amount` is a decimal string (not f64) so a
+/// meaningful Seed amount doesn't lose precision in transit.
+#[derive(Debug, Deserialize)]
+pub struct StakeRequest {
+    pub wallet_address: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+    pub amount: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnstakeRequest {
+    pub wallet_address: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+}

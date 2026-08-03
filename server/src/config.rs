@@ -17,6 +17,32 @@ pub struct GovernanceConfig {
     /// Per-wallet upload rate limit (§7.7): max job-folder uploads per window.
     pub upload_rate_limit_per_window: u32,
     pub upload_rate_limit_window_secs: u64,
+
+    /// §7.2 stake + slash. Staking is opt-in (see 0004_stake.sql's doc
+    /// comment on why it can't gate cold-start participation).
+    ///
+    /// Minimum staked_amount to count as "staked" for uptime-reward
+    /// eligibility. PLACEHOLDER — the plan explicitly says this needs
+    /// modeling against expected per-task payout before picking a real
+    /// number ("high enough that colluding costs more than it could steal,
+    /// low enough not to gate out legitimate small operators"); not done
+    /// here, this is a round number to make the mechanism testable.
+    pub min_stake_amount: f64,
+    /// Confirmed-misbehavior strikes (lost §7.4 reputation tiebreaks while
+    /// staked) before a slash fires — pattern-based per §7.2's own
+    /// reasoning, not a single-failure trigger.
+    pub slash_strike_threshold: u32,
+    /// Fraction of staked_amount burned per slash event.
+    pub slash_fraction: f64,
+    /// Cooldown between requesting an unstake and it finalizing —
+    /// what stops a worker from misbehaving and exiting before a slash
+    /// lands. Short here for dev testing; a real deployment needs this
+    /// much longer.
+    pub unstake_cooldown_secs: u64,
+    /// Fraction of each folder's gpu_pool_value held back for uptime
+    /// rewards (§7.2: "a smaller emission stream or held-back percentage
+    /// of the GPU pool") rather than a wholly separate emission source.
+    pub uptime_reward_share: f64,
 }
 
 impl Default for GovernanceConfig {
@@ -29,6 +55,11 @@ impl Default for GovernanceConfig {
             min_client_version: "0.1.0",
             upload_rate_limit_per_window: 20,
             upload_rate_limit_window_secs: 3600,
+            min_stake_amount: 1000.0,
+            slash_strike_threshold: 3,
+            slash_fraction: 0.2,
+            unstake_cooldown_secs: 3600,
+            uptime_reward_share: 0.05,
         }
     }
 }

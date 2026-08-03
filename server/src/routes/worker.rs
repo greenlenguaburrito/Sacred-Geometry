@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::models::{
     TaskAssignment, TaskFailureReport, TaskPollRequest, TaskSubmission, TileBounds, WorkerRegistration,
 };
-use crate::{auth, payout, redis_queue, verify, AppState};
+use crate::{auth, payout, redis_queue, stake, verify, AppState};
 
 const TASK_TIMEOUT_SECS: i64 = 300;
 /// Bounded retry budget for poll()'s self-collision guard (see its doc
@@ -388,6 +388,7 @@ pub async fn submit(
                 record_consensus_outcome(&state.db, &sibling_worker, false)
                     .await
                     .map_err(internal_err)?;
+                stake::record_strike_and_maybe_slash(&state, &sibling_worker).await?;
                 payout::record_share_and_settle_if_complete(&state, sub.task_id, &sub.worker_wallet, sub.step_count)
                     .await?;
             } else if their_rep > my_rep {
@@ -407,6 +408,7 @@ pub async fn submit(
                 record_consensus_outcome(&state.db, &sub.worker_wallet, false)
                     .await
                     .map_err(internal_err)?;
+                stake::record_strike_and_maybe_slash(&state, &sub.worker_wallet).await?;
                 payout::record_share_and_settle_if_complete(&state, sibling_task_id, &sibling_worker, sibling_step_count)
                     .await?;
             } else {

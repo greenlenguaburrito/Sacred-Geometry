@@ -92,12 +92,25 @@ VulkanComputeRenderer::VulkanComputeRenderer() {
         return;
     }
 
+    VkCommandBufferAllocateInfo cbAllocInfo{};
+    cbAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbAllocInfo.commandPool = commandPool_;
+    cbAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbAllocInfo.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device_, &cbAllocInfo, &commandBuffer_) != VK_SUCCESS) {
+        initError_ = "vkAllocateCommandBuffers failed";
+        return;
+    }
+
     ready_ = true;
 }
 
 VulkanComputeRenderer::~VulkanComputeRenderer() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        destroyBufferCache();
+        destroyShaderCache();
+        if (commandBuffer_ != VK_NULL_HANDLE) vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer_);
         if (commandPool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, commandPool_, nullptr);
         vkDestroyDevice(device_, nullptr);
     }
@@ -119,36 +132,91 @@ uint32_t VulkanComputeRenderer::findMemoryType(uint32_t typeFilter, VkMemoryProp
     return 0;
 }
 
-VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std::string& userGlslSource,
-                                                                       int resolutionWidth, int resolutionHeight,
-                                                                       int tileX1, int tileY1, int tileX2,
-                                                                       int tileY2) {
-    RenderResult result;
+bool VulkanComputeRenderer::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                                          VkMemoryPropertyFlags properties, VkBuffer& buffer,
+                                          VkDeviceMemory& memory) {
+    VkBufferCreateInfo bufInfo{};
+    bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufInfo.size = size;
+    bufInfo.usage = usage;
+    bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-    if (!ready_) {
-        result.error = "Vulkan renderer not initialized: " + initError_;
-        return result;
+    if (vkCreateBuffer(device_, &bufInfo, nullptr, &buffer) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements memReq;
+    vkGetBufferMemoryRequirements(device_, buffer, &memReq);
+
+    bool found = false;
+    uint32_t memTypeIndex = findMemoryType(memReq.memoryTypeBits, properties, found);
+    if (!found) return false;
+
+    VkMemoryAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = memReq.size;
+    allocInfo.memoryTypeIndex = memTypeIndex;
+
+    if (vkAllocateMemory(device_, &allocInfo, nullptr, &memory) != VK_SUCCESS) return false;
+    if (vkBindBufferMemory(device_, buffer, memory, 0) != VK_SUCCESS) return false;
+    return true;
+}
+
+void VulkanComputeRenderer::destroyShaderCache() {
+    if (cachedDescriptorPool_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(device_, cachedDescriptorPool_, nullptr);
+        cachedDescriptorPool_ = VK_NULL_HANDLE;
+        cachedDescriptorSet_ = VK_NULL_HANDLE; // freed implicitly with the pool
+    }
+    if (cachedPipeline_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_, cachedPipeline_, nullptr);
+        cachedPipeline_ = VK_NULL_HANDLE;
+    }
+    if (cachedPipelineLayout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device_, cachedPipelineLayout_, nullptr);
+        cachedPipelineLayout_ = VK_NULL_HANDLE;
+    }
+    if (cachedDescriptorSetLayout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device_, cachedDescriptorSetLayout_, nullptr);
+        cachedDescriptorSetLayout_ = VK_NULL_HANDLE;
+    }
+    if (cachedShaderModule_ != VK_NULL_HANDLE) {
+        vkDestroyShaderModule(device_, cachedShaderModule_, nullptr);
+        cachedShaderModule_ = VK_NULL_HANDLE;
+    }
+    cachedGlslSource_.clear();
+}
+
+void VulkanComputeRenderer::destroyBufferCache() {
+    auto destroyOne = [&](VkBuffer& buf, VkDeviceMemory& mem) {
+        if (buf != VK_NULL_HANDLE) { vkDestroyBuffer(device_, buf, nullptr); buf = VK_NULL_HANDLE; }
+        if (mem != VK_NULL_HANDLE) { vkFreeMemory(device_, mem, nullptr); mem = VK_NULL_HANDLE; }
+    };
+    destroyOne(cachedColorBufferDevice_, cachedColorMemoryDevice_);
+    destroyOne(cachedColorBufferStaging_, cachedColorMemoryStaging_);
+    destroyOne(cachedStepsBufferDevice_, cachedStepsMemoryDevice_);
+    destroyOne(cachedStepsBufferStaging_, cachedStepsMemoryStaging_);
+    cachedBufferCapacityPixels_ = 0;
+}
+
+bool VulkanComputeRenderer::ensureShaderPipeline(const std::string& userGlslSource, std::string& error) {
+    if (cachedPipeline_ != VK_NULL_HANDLE && cachedGlslSource_ == userGlslSource) {
+        return true; // cache hit — same shader as last call
     }
 
-    const int tileW = tileX2 - tileX1;
-    const int tileH = tileY2 - tileY1;
-    const uint32_t pixelCount = static_cast<uint32_t>(tileW) * static_cast<uint32_t>(tileH);
+    destroyShaderCache();
 
     SpirvCompileResult spirv = compile_compute_shader_to_spirv(build_compute_shader_source(userGlslSource));
     if (!spirv.ok) {
-        result.error = "shader compile failed: " + spirv.error;
-        return result;
+        error = "shader compile failed: " + spirv.error;
+        return false;
     }
 
     VkShaderModuleCreateInfo shaderInfo{};
     shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     shaderInfo.codeSize = spirv.spirv.size() * sizeof(uint32_t);
     shaderInfo.pCode = spirv.spirv.data();
-
-    VkShaderModule shaderModule = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device_, &shaderInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-        result.error = "vkCreateShaderModule failed";
-        return result;
+    if (vkCreateShaderModule(device_, &shaderInfo, nullptr, &cachedShaderModule_) != VK_SUCCESS) {
+        error = "vkCreateShaderModule failed";
+        return false;
     }
 
     VkDescriptorSetLayoutBinding bindings[2]{};
@@ -165,12 +233,10 @@ VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std:
     dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     dslInfo.bindingCount = 2;
     dslInfo.pBindings = bindings;
-
-    VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
-    if (vkCreateDescriptorSetLayout(device_, &dslInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS) {
-        result.error = "vkCreateDescriptorSetLayout failed";
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
-        return result;
+    if (vkCreateDescriptorSetLayout(device_, &dslInfo, nullptr, &cachedDescriptorSetLayout_) != VK_SUCCESS) {
+        error = "vkCreateDescriptorSetLayout failed";
+        destroyShaderCache();
+        return false;
     }
 
     VkPushConstantRange pushRange{};
@@ -181,89 +247,29 @@ VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std:
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &descriptorSetLayout;
+    layoutInfo.pSetLayouts = &cachedDescriptorSetLayout_;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
-
-    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-    if (vkCreatePipelineLayout(device_, &layoutInfo, nullptr, &pipelineLayout) != VK_SUCCESS) {
-        result.error = "vkCreatePipelineLayout failed";
-        vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
-        return result;
+    if (vkCreatePipelineLayout(device_, &layoutInfo, nullptr, &cachedPipelineLayout_) != VK_SUCCESS) {
+        error = "vkCreatePipelineLayout failed";
+        destroyShaderCache();
+        return false;
     }
 
     VkPipelineShaderStageCreateInfo stageInfo{};
     stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stageInfo.module = shaderModule;
+    stageInfo.module = cachedShaderModule_;
     stageInfo.pName = "main";
 
     VkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipelineInfo.stage = stageInfo;
-    pipelineInfo.layout = pipelineLayout;
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
-        result.error = "vkCreateComputePipelines failed (shader compiled, but the pipeline itself was rejected)";
-        vkDestroyPipelineLayout(device_, pipelineLayout, nullptr);
-        vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
-        return result;
-    }
-
-    // Output buffers: host-visible + host-coherent so we can map/read
-    // directly without a staging-buffer copy — fine at this data volume (a
-    // few KB per tile). A throughput-focused rewrite would use device-local
-    // memory plus an explicit copy instead.
-    VkDeviceSize colorBufferSize = static_cast<VkDeviceSize>(pixelCount) * sizeof(float) * 4;
-    VkDeviceSize stepsBufferSize = static_cast<VkDeviceSize>(pixelCount) * sizeof(int32_t);
-
-    auto createHostBuffer = [&](VkDeviceSize size, VkBuffer& buffer, VkDeviceMemory& memory) -> bool {
-        VkBufferCreateInfo bufInfo{};
-        bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufInfo.size = size;
-        bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-        if (vkCreateBuffer(device_, &bufInfo, nullptr, &buffer) != VK_SUCCESS) return false;
-
-        VkMemoryRequirements memReq;
-        vkGetBufferMemoryRequirements(device_, buffer, &memReq);
-
-        bool found = false;
-        uint32_t memTypeIndex = findMemoryType(
-            memReq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, found);
-        if (!found) return false;
-
-        VkMemoryAllocateInfo allocInfo{};
-        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocInfo.allocationSize = memReq.size;
-        allocInfo.memoryTypeIndex = memTypeIndex;
-
-        if (vkAllocateMemory(device_, &allocInfo, nullptr, &memory) != VK_SUCCESS) return false;
-        if (vkBindBufferMemory(device_, buffer, memory, 0) != VK_SUCCESS) return false;
-        return true;
-    };
-
-    VkBuffer colorBuffer = VK_NULL_HANDLE, stepsBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory colorMemory = VK_NULL_HANDLE, stepsMemory = VK_NULL_HANDLE;
-
-    bool buffersOk = createHostBuffer(colorBufferSize, colorBuffer, colorMemory) &&
-                      createHostBuffer(stepsBufferSize, stepsBuffer, stepsMemory);
-
-    if (!buffersOk) {
-        result.error = "failed to create/allocate output buffers";
-        if (colorBuffer != VK_NULL_HANDLE) vkDestroyBuffer(device_, colorBuffer, nullptr);
-        if (colorMemory != VK_NULL_HANDLE) vkFreeMemory(device_, colorMemory, nullptr);
-        if (stepsBuffer != VK_NULL_HANDLE) vkDestroyBuffer(device_, stepsBuffer, nullptr);
-        if (stepsMemory != VK_NULL_HANDLE) vkFreeMemory(device_, stepsMemory, nullptr);
-        vkDestroyPipeline(device_, pipeline, nullptr);
-        vkDestroyPipelineLayout(device_, pipelineLayout, nullptr);
-        vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
-        return result;
+    pipelineInfo.layout = cachedPipelineLayout_;
+    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &cachedPipeline_) != VK_SUCCESS) {
+        error = "vkCreateComputePipelines failed (shader compiled, but the pipeline itself was rejected)";
+        destroyShaderCache();
+        return false;
     }
 
     VkDescriptorPoolSize poolSize{};
@@ -275,89 +281,113 @@ VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std:
     descPoolInfo.maxSets = 1;
     descPoolInfo.poolSizeCount = 1;
     descPoolInfo.pPoolSizes = &poolSize;
-
-    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-    if (vkCreateDescriptorPool(device_, &descPoolInfo, nullptr, &descriptorPool) != VK_SUCCESS) {
-        result.error = "vkCreateDescriptorPool failed";
-        vkDestroyBuffer(device_, colorBuffer, nullptr);
-        vkFreeMemory(device_, colorMemory, nullptr);
-        vkDestroyBuffer(device_, stepsBuffer, nullptr);
-        vkFreeMemory(device_, stepsMemory, nullptr);
-        vkDestroyPipeline(device_, pipeline, nullptr);
-        vkDestroyPipelineLayout(device_, pipelineLayout, nullptr);
-        vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
-        return result;
+    if (vkCreateDescriptorPool(device_, &descPoolInfo, nullptr, &cachedDescriptorPool_) != VK_SUCCESS) {
+        error = "vkCreateDescriptorPool failed";
+        destroyShaderCache();
+        return false;
     }
 
     VkDescriptorSetAllocateInfo dsAllocInfo{};
     dsAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsAllocInfo.descriptorPool = descriptorPool;
+    dsAllocInfo.descriptorPool = cachedDescriptorPool_;
     dsAllocInfo.descriptorSetCount = 1;
-    dsAllocInfo.pSetLayouts = &descriptorSetLayout;
+    dsAllocInfo.pSetLayouts = &cachedDescriptorSetLayout_;
+    if (vkAllocateDescriptorSets(device_, &dsAllocInfo, &cachedDescriptorSet_) != VK_SUCCESS) {
+        error = "vkAllocateDescriptorSets failed";
+        destroyShaderCache();
+        return false;
+    }
 
-    VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(device_, &dsAllocInfo, &descriptorSet) != VK_SUCCESS) {
-        result.error = "vkAllocateDescriptorSets failed";
-        vkDestroyDescriptorPool(device_, descriptorPool, nullptr);
-        vkDestroyBuffer(device_, colorBuffer, nullptr);
-        vkFreeMemory(device_, colorMemory, nullptr);
-        vkDestroyBuffer(device_, stepsBuffer, nullptr);
-        vkFreeMemory(device_, stepsMemory, nullptr);
-        vkDestroyPipeline(device_, pipeline, nullptr);
-        vkDestroyPipelineLayout(device_, pipelineLayout, nullptr);
-        vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
+    cachedGlslSource_ = userGlslSource;
+    return true;
+}
+
+bool VulkanComputeRenderer::ensureBuffers(uint32_t pixelCount, std::string& error) {
+    if (cachedColorBufferDevice_ != VK_NULL_HANDLE && pixelCount <= cachedBufferCapacityPixels_) {
+        return true; // existing buffers already cover this many pixels
+    }
+
+    destroyBufferCache();
+
+    VkDeviceSize colorSize = static_cast<VkDeviceSize>(pixelCount) * sizeof(float) * 4;
+    VkDeviceSize stepsSize = static_cast<VkDeviceSize>(pixelCount) * sizeof(int32_t);
+
+    bool ok = createBuffer(colorSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, cachedColorBufferDevice_, cachedColorMemoryDevice_) &&
+               createBuffer(colorSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            cachedColorBufferStaging_, cachedColorMemoryStaging_) &&
+               createBuffer(stepsSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, cachedStepsBufferDevice_, cachedStepsMemoryDevice_) &&
+               createBuffer(stepsSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            cachedStepsBufferStaging_, cachedStepsMemoryStaging_);
+
+    if (!ok) {
+        error = "failed to create/allocate device-local + staging output buffers";
+        destroyBufferCache();
+        return false;
+    }
+
+    cachedBufferCapacityPixels_ = pixelCount;
+    return true;
+}
+
+VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std::string& userGlslSource,
+                                                                       int resolutionWidth, int resolutionHeight,
+                                                                       int tileX1, int tileY1, int tileX2,
+                                                                       int tileY2) {
+    RenderResult result;
+
+    if (!ready_) {
+        result.error = "Vulkan renderer not initialized: " + initError_;
         return result;
     }
 
-    VkDescriptorBufferInfo colorBufInfo{colorBuffer, 0, colorBufferSize};
-    VkDescriptorBufferInfo stepsBufInfo{stepsBuffer, 0, stepsBufferSize};
+    const int tileW = tileX2 - tileX1;
+    const int tileH = tileY2 - tileY1;
+    const uint32_t pixelCount = static_cast<uint32_t>(tileW) * static_cast<uint32_t>(tileH);
+
+    std::string setupError;
+    if (!ensureShaderPipeline(userGlslSource, setupError) || !ensureBuffers(pixelCount, setupError)) {
+        result.error = setupError;
+        return result;
+    }
+
+    VkDeviceSize colorRange = static_cast<VkDeviceSize>(pixelCount) * sizeof(float) * 4;
+    VkDeviceSize stepsRange = static_cast<VkDeviceSize>(pixelCount) * sizeof(int32_t);
+
+    // Descriptor set is updated every call (not just on a shader-cache
+    // miss) since the buffer *range* actually in use for this tile can be
+    // smaller than the cached buffers' full capacity.
+    VkDescriptorBufferInfo colorBufInfo{cachedColorBufferDevice_, 0, colorRange};
+    VkDescriptorBufferInfo stepsBufInfo{cachedStepsBufferDevice_, 0, stepsRange};
 
     VkWriteDescriptorSet writes[2]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = descriptorSet;
+    writes[0].dstSet = cachedDescriptorSet_;
     writes[0].dstBinding = 0;
     writes[0].descriptorCount = 1;
     writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[0].pBufferInfo = &colorBufInfo;
     writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = descriptorSet;
+    writes[1].dstSet = cachedDescriptorSet_;
     writes[1].dstBinding = 1;
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[1].pBufferInfo = &stepsBufInfo;
-
     vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
 
-    VkCommandBufferAllocateInfo cbAllocInfo{};
-    cbAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbAllocInfo.commandPool = commandPool_;
-    cbAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbAllocInfo.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device_, &cbAllocInfo, &cmd) != VK_SUCCESS) {
-        result.error = "vkAllocateCommandBuffers failed";
-        vkDestroyDescriptorPool(device_, descriptorPool, nullptr);
-        vkDestroyBuffer(device_, colorBuffer, nullptr);
-        vkFreeMemory(device_, colorMemory, nullptr);
-        vkDestroyBuffer(device_, stepsBuffer, nullptr);
-        vkFreeMemory(device_, stepsMemory, nullptr);
-        vkDestroyPipeline(device_, pipeline, nullptr);
-        vkDestroyPipelineLayout(device_, pipelineLayout, nullptr);
-        vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-        vkDestroyShaderModule(device_, shaderModule, nullptr);
-        return result;
-    }
+    vkResetCommandBuffer(commandBuffer_, 0);
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &beginInfo);
+    vkBeginCommandBuffer(commandBuffer_, &beginInfo);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, cachedPipeline_);
+    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, cachedPipelineLayout_, 0, 1,
+                             &cachedDescriptorSet_, 0, nullptr);
 
     PushConstants pc{};
     pc.tileOriginX = tileX1;
@@ -366,26 +396,50 @@ VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std:
     pc.tileSizeY = tileH;
     pc.resolutionX = static_cast<float>(resolutionWidth);
     pc.resolutionY = static_cast<float>(resolutionHeight);
-    vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+    vkCmdPushConstants(commandBuffer_, cachedPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants),
+                        &pc);
 
     uint32_t groupCountX = (static_cast<uint32_t>(tileW) + 7) / 8;
     uint32_t groupCountY = (static_cast<uint32_t>(tileH) + 7) / 8;
-    vkCmdDispatch(cmd, groupCountX, groupCountY, 1);
+    vkCmdDispatch(commandBuffer_, groupCountX, groupCountY, 1);
 
-    vkEndCommandBuffer(cmd);
+    // The compute shader's SSBO writes must complete before the transfer
+    // stage reads the same buffers to copy them into staging memory.
+    VkBufferMemoryBarrier barriers[2]{};
+    barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barriers[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].buffer = cachedColorBufferDevice_;
+    barriers[0].offset = 0;
+    barriers[0].size = colorRange;
+    barriers[1] = barriers[0];
+    barriers[1].buffer = cachedStepsBufferDevice_;
+    barriers[1].size = stepsRange;
+
+    vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                          nullptr, 2, barriers, 0, nullptr);
+
+    VkBufferCopy colorCopy{0, 0, colorRange};
+    vkCmdCopyBuffer(commandBuffer_, cachedColorBufferDevice_, cachedColorBufferStaging_, 1, &colorCopy);
+    VkBufferCopy stepsCopy{0, 0, stepsRange};
+    vkCmdCopyBuffer(commandBuffer_, cachedStepsBufferDevice_, cachedStepsBufferStaging_, 1, &stepsCopy);
+
+    vkEndCommandBuffer(commandBuffer_);
 
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
+    submitInfo.pCommandBuffers = &commandBuffer_;
 
     vkQueueSubmit(computeQueue_, 1, &submitInfo, VK_NULL_HANDLE);
     vkQueueWaitIdle(computeQueue_);
 
     void* colorData = nullptr;
-    vkMapMemory(device_, colorMemory, 0, colorBufferSize, 0, &colorData);
+    vkMapMemory(device_, cachedColorMemoryStaging_, 0, colorRange, 0, &colorData);
     void* stepsData = nullptr;
-    vkMapMemory(device_, stepsMemory, 0, stepsBufferSize, 0, &stepsData);
+    vkMapMemory(device_, cachedStepsMemoryStaging_, 0, stepsRange, 0, &stepsData);
 
     result.pixelsRgb.resize(static_cast<size_t>(pixelCount) * 3);
     const float* colorFloats = static_cast<const float*>(colorData);
@@ -402,19 +456,8 @@ VulkanComputeRenderer::RenderResult VulkanComputeRenderer::renderTile(const std:
     }
     result.totalSteps = totalSteps;
 
-    vkUnmapMemory(device_, colorMemory);
-    vkUnmapMemory(device_, stepsMemory);
-
-    vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
-    vkDestroyDescriptorPool(device_, descriptorPool, nullptr);
-    vkDestroyBuffer(device_, colorBuffer, nullptr);
-    vkFreeMemory(device_, colorMemory, nullptr);
-    vkDestroyBuffer(device_, stepsBuffer, nullptr);
-    vkFreeMemory(device_, stepsMemory, nullptr);
-    vkDestroyPipeline(device_, pipeline, nullptr);
-    vkDestroyPipelineLayout(device_, pipelineLayout, nullptr);
-    vkDestroyDescriptorSetLayout(device_, descriptorSetLayout, nullptr);
-    vkDestroyShaderModule(device_, shaderModule, nullptr);
+    vkUnmapMemory(device_, cachedColorMemoryStaging_);
+    vkUnmapMemory(device_, cachedStepsMemoryStaging_);
 
     result.ok = true;
     return result;

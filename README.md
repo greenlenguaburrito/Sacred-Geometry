@@ -13,7 +13,7 @@ verify loop end-to-end before the economic layer (A5+) or Track B
 | A1 — core server skeleton | Built: axum REST API, Postgres + Redis wiring, health check, version-check, governance config (§7.9) |
 | A2 — CPU architect client | **Built and verified end-to-end**: a real mutation-based SDF generator (`cpu-client/src/sdf_genome.h`) produces varied shaders — sphere/box/torus primitives, axis folds, modulo repetition, boolean union/subtract/intersect — self-validates each one by actually compiling it (`glslangValidator`, same as gpu-client) before upload, and runs generation and upload on separate threads so a slow POST never stalls the next mutation. In one test run: 6 mutated variants (7 distinct shapes total this session), all compiled clean, all uploaded, all rendered correctly by real Vulkan workers |
 | A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
-| A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily). **Real GPU execution, verified end-to-end**: `gpu-client --engine vulkan` (default) compiles whatever GLSL the server assigns to SPIR-V and runs it as a genuine headless Vulkan compute shader on real GPU hardware (AMD Radeon RX 570) — two independent `gpu-client` processes rendered all 16 tiles of a 64x64 grid, agreed exactly on RGB + step count for every one, and all 32 render_tasks reached `SUCCESS` with zero disputes |
+| A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily). **Real GPU execution, verified end-to-end**: `gpu-client --engine vulkan` (default) compiles whatever GLSL the server assigns to SPIR-V and runs it as a genuine headless Vulkan compute shader on real GPU hardware (AMD Radeon RX 570). Pipeline is cached per shader with device-local output buffers (see below) — making rendering fast enough to expose, and fix, a real row-locking race in the consensus submit path |
 | A5 — payout ledger | **Built and verified against real render runs**: `V_total = tiles * resolution_area * shader_complexity` split into architect royalty and GPU pool at upload time (`payout::create_payout_ledger`); GPU shares accumulate per verified tile using its `step_count`; folder settlement is an atomic OPEN->PROCESSING claim (no polling loop) once every tile has a SUCCESS; junk-folder penalty (>=50% of a folder's render_tasks FAILED -> `DISPUTED` + blacklist) fed by a real `/worker/report-failure` endpoint, not just timeout guessing. Runs against `server/src/chain.rs`, a minimal internal B1 stub (mint-on-settle, no pre-mine, per §7.1) — real Track B settlement is still not built |
 | §7.2 — stake + slash | **Built and verified end-to-end**: opt-in staking (`server/src/stake.rs`), strikes-based slashing tied to §7.4's reputation tiebreak (3 lost tiebreaks -> 20% of stake burned, config-driven), an unstake cooldown before withdrawal finalizes, and an uptime reward held back from each folder's GPU pool and split among currently-active staked workers. Closes the "same operator, two wallets colluding" gap flagged above — real value is now at risk for a wallet that repeatedly loses consensus disputes |
 | A6 (stitch/curation), A7 (gallery) | Not built |
@@ -175,6 +175,36 @@ staked_amount 2000 -> 1600) and reset to 0. Requested an unstake, backdated
 reaper finalized it — `status` -> `WITHDRAWN`, exactly 1600 credited back
 to `token_balances`, a matching `token_transactions` row.
 
+### Performance: cached Vulkan pipelines, device-local buffers — and a real race condition this surfaced
+
+`gpu-client/src/vulkan_compute.{h,cpp}` no longer recompiles the shader and
+rebuilds the whole pipeline on every single tile — it caches the shader
+module, descriptor set/layout, pipeline layout, pipeline, and command
+buffer keyed by `glsl_source`, only recreating them when the shader
+actually changes between calls. Output buffers are reused across calls
+when a tile fits within already-allocated capacity, and now live in
+device-local memory (the shader writes here) with an explicit
+host-visible staging buffer + `vkCmdCopyBuffer` + pipeline barrier for
+readback, rather than the shader writing directly into host-visible
+memory.
+
+**Making rendering faster surfaced a real, pre-existing race condition in
+the consensus logic, confirmed and fixed.** `worker.rs::submit`'s
+first-submission-parks-in-VERIFYING check was a plain `SELECT` followed by
+a conditional `UPDATE` — two concurrent submissions for the same tile
+could both read "sibling not VERIFYING yet" before either write landed,
+and both park themselves in VERIFYING, permanently stuck (neither ever
+sees the other as "the second submitter"). This was always possible in
+principle; it took the faster cached pipeline actually landing two
+workers' submissions close enough together to hit the window in testing —
+16 tiles reproduced it 7 times in one run (14 of 32 render_tasks stuck).
+Fixed by locking every row in a tile's `tile_group` in one `SELECT ...
+ORDER BY task_id FOR UPDATE` statement (not "my row" then "the sibling" as
+two separate lock acquisitions, which would deadlock two transactions each
+holding what the other wants) inside a single transaction spanning the
+whole decision. Re-ran the identical two-worker scenario twice after the
+fix: 32/32 `SUCCESS`, zero stuck, both times.
+
 ## Known simplifications (read before extending)
 
 - **No real client-side signing.** `server/src/auth.rs` verifies ed25519
@@ -314,15 +344,9 @@ Matches `master_plan_1.md` §5:
    `RENDER_POOL_AUTH_DEV_MODE`. (Decided: a self-custodial wallet CLI, not
    an approval-relay app — see the collusion/custody discussion this
    session. Deferred for now.)
-2. Performance follow-up now that correctness is proven: cache compiled
-   pipelines per distinct `glsl_source` instead of recompiling/rebuilding
-   on every single tile (`vulkan_compute.h`'s doc comment flags this), and
-   move output buffers to device-local memory with an explicit copy — this
-   matters more now that shaders actually vary and can't share one cached
-   pipeline across an entire run.
-3. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
+2. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
    for organic joins) now that the mutation/codegen/self-validation
    scaffolding is proven out.
-4. Model real numbers for `min_stake_amount`/`slash_fraction` against
+3. Model real numbers for `min_stake_amount`/`slash_fraction` against
    expected per-task payout — §7.2's placeholders are testable, not
    calibrated.

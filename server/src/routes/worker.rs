@@ -262,42 +262,62 @@ pub async fn submit(
 
     let my_pixels = decode_pixels_f32(&sub.pixels_base64)?;
 
-    let task_row: Option<(Uuid, Uuid, i32, i32, i32, i32)> = sqlx::query_as(
-        "SELECT tile_group_id, shader_id, tile_x1, tile_y1, tile_x2, tile_y2
-         FROM render_tasks
-         WHERE task_id = $1 AND assigned_worker = $2 AND status = 'ASSIGNED'",
-    )
-    .bind(sub.task_id)
-    .bind(&sub.worker_wallet)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(internal_err)?;
+    let group_lookup: Option<(Uuid,)> =
+        sqlx::query_as("SELECT tile_group_id FROM render_tasks WHERE task_id = $1")
+            .bind(sub.task_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(internal_err)?;
+    let Some((tile_group_id,)) = group_lookup else {
+        return Err((StatusCode::CONFLICT, "unknown task_id".into()));
+    };
 
-    let Some((tile_group_id, shader_id, x1, y1, x2, y2)) = task_row else {
+    let mut tx = state.db.begin().await.map_err(internal_err)?;
+
+    // Lock every row in this tile_group in ONE statement, in a fixed order
+    // (ORDER BY task_id). A bare SELECT here let two concurrent submissions
+    // for the same tile both read "sibling not VERIFYING yet" and both park
+    // themselves in VERIFYING — permanently stuck, since neither ever sees
+    // the other as the "second" submitter. Confirmed for real once the
+    // Vulkan pipeline cache made submissions land close enough together to
+    // hit the window. Locking the whole group in one ordered statement
+    // (rather than "my row" then "the sibling" as two separate lock
+    // acquisitions) is what avoids a deadlock between two transactions each
+    // trying to lock the other's already-held row.
+    let rows: Vec<(Uuid, String, Option<String>, Option<i64>, Option<String>, Uuid, i32, i32, i32, i32)> =
+        sqlx::query_as(
+            "SELECT task_id, status::text, assigned_worker, step_count, pixels_base64,
+                    shader_id, tile_x1, tile_y1, tile_x2, tile_y2
+             FROM render_tasks
+             WHERE tile_group_id = $1
+             ORDER BY task_id
+             FOR UPDATE",
+        )
+        .bind(tile_group_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal_err)?;
+
+    let Some(my_idx) = rows.iter().position(|r| r.0 == sub.task_id) else {
+        return Err((StatusCode::CONFLICT, "unknown task_id".into()));
+    };
+    let (_, my_status, my_assigned_worker, _, _, shader_id, x1, y1, x2, y2) = rows[my_idx].clone();
+
+    if my_status != "ASSIGNED" || my_assigned_worker.as_deref() != Some(sub.worker_wallet.as_str()) {
         return Err((
             StatusCode::CONFLICT,
             "task is not currently ASSIGNED to this worker (already timed out, submitted, or unknown task_id)".into(),
         ));
-    };
+    }
 
-    let sibling: Option<(Uuid, String, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT task_id, status::text, assigned_worker, step_count, pixels_base64
-         FROM render_tasks
-         WHERE tile_group_id = $1 AND task_id <> $2",
-    )
-    .bind(tile_group_id)
-    .bind(sub.task_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(internal_err)?;
-
-    let Some((sibling_task_id, sibling_status, sibling_worker, sibling_step_count, sibling_pixels_b64)) = sibling
-    else {
+    let Some(sibling_idx) = rows.iter().position(|r| r.0 != sub.task_id) else {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "sibling render_task row missing (data integrity)".into(),
         ));
     };
+    let (sibling_task_id, sibling_status, sibling_worker, sibling_step_count, sibling_pixels_b64, ..) =
+        rows[sibling_idx].clone();
 
     if sibling_status != "VERIFYING" {
         // First of the pair to submit — park it and wait for the sibling.
@@ -306,14 +326,16 @@ pub async fn submit(
         // different worker, which then compares against what's parked here.
         sqlx::query(
             "UPDATE render_tasks SET status = 'VERIFYING', step_count = $1, pixels_base64 = $2
-             WHERE task_id = $3 AND status = 'ASSIGNED'",
+             WHERE task_id = $3",
         )
         .bind(sub.step_count)
         .bind(&sub.pixels_base64)
         .bind(sub.task_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(internal_err)?;
+
+        tx.commit().await.map_err(internal_err)?;
 
         touch_worker(&state, &sub.worker_wallet).await.map_err(internal_err)?;
         return Ok(StatusCode::ACCEPTED);
@@ -342,14 +364,15 @@ pub async fn submit(
             sqlx::query("UPDATE render_tasks SET status = 'SUCCESS', step_count = $1 WHERE task_id = $2")
                 .bind(sub.step_count)
                 .bind(sub.task_id)
-                .execute(&state.db)
+                .execute(&mut *tx)
                 .await
                 .map_err(internal_err)?;
             sqlx::query("UPDATE render_tasks SET status = 'SUCCESS' WHERE task_id = $1")
                 .bind(sibling_task_id)
-                .execute(&state.db)
+                .execute(&mut *tx)
                 .await
                 .map_err(internal_err)?;
+            tx.commit().await.map_err(internal_err)?;
 
             record_consensus_outcome(&state.db, &sub.worker_wallet, true)
                 .await
@@ -374,14 +397,15 @@ pub async fn submit(
                 sqlx::query("UPDATE render_tasks SET status = 'SUCCESS', step_count = $1 WHERE task_id = $2")
                     .bind(sub.step_count)
                     .bind(sub.task_id)
-                    .execute(&state.db)
+                    .execute(&mut *tx)
                     .await
                     .map_err(internal_err)?;
                 sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1")
                     .bind(sibling_task_id)
-                    .execute(&state.db)
+                    .execute(&mut *tx)
                     .await
                     .map_err(internal_err)?;
+                tx.commit().await.map_err(internal_err)?;
                 record_consensus_outcome(&state.db, &sub.worker_wallet, true)
                     .await
                     .map_err(internal_err)?;
@@ -394,14 +418,15 @@ pub async fn submit(
             } else if their_rep > my_rep {
                 sqlx::query("UPDATE render_tasks SET status = 'SUCCESS' WHERE task_id = $1")
                     .bind(sibling_task_id)
-                    .execute(&state.db)
+                    .execute(&mut *tx)
                     .await
                     .map_err(internal_err)?;
                 sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1")
                     .bind(sub.task_id)
-                    .execute(&state.db)
+                    .execute(&mut *tx)
                     .await
                     .map_err(internal_err)?;
+                tx.commit().await.map_err(internal_err)?;
                 record_consensus_outcome(&state.db, &sibling_worker, true)
                     .await
                     .map_err(internal_err)?;
@@ -415,9 +440,10 @@ pub async fn submit(
                 sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1 OR task_id = $2")
                     .bind(sub.task_id)
                     .bind(sibling_task_id)
-                    .execute(&state.db)
+                    .execute(&mut *tx)
                     .await
                     .map_err(internal_err)?;
+                tx.commit().await.map_err(internal_err)?;
                 requeue_fresh_replica_pair(&state, shader_id, (x1, y1, x2, y2)).await?;
             }
         }

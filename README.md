@@ -11,7 +11,7 @@ verify loop end-to-end before the economic layer (A5+) or Track B
 | Plan ref | Status |
 |---|---|
 | A1 — core server skeleton | Built: axum REST API, Postgres + Redis wiring, health check, version-check, governance config (§7.9) |
-| A2 — CPU architect client | Scaffolded: fixed test shader only (no real evolutionary generator — see below on why that's genuinely blocked, not just undone), but the tile-grid slicer is real and packages + uploads one job folder with multiple tiles |
+| A2 — CPU architect client | **Built and verified end-to-end**: a real mutation-based SDF generator (`cpu-client/src/sdf_genome.h`) produces varied shaders — sphere/box/torus primitives, axis folds, modulo repetition, boolean union/subtract/intersect — self-validates each one by actually compiling it (`glslangValidator`, same as gpu-client) before upload, and runs generation and upload on separate threads so a slow POST never stalls the next mutation. In one test run: 6 mutated variants (7 distinct shapes total this session), all compiled clean, all uploaded, all rendered correctly by real Vulkan workers |
 | A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
 | A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily). **Real GPU execution, verified end-to-end**: `gpu-client --engine vulkan` (default) compiles whatever GLSL the server assigns to SPIR-V and runs it as a genuine headless Vulkan compute shader on real GPU hardware (AMD Radeon RX 570) — two independent `gpu-client` processes rendered all 16 tiles of a 64x64 grid, agreed exactly on RGB + step count for every one, and all 32 render_tasks reached `SUCCESS` with zero disputes |
 | A5 (payout), A6 (stitch/curation), A7 (gallery) | Not built |
@@ -40,6 +40,46 @@ from running two processes under two *different* wallet addresses and
 having them collude on a tile they both control — the self-collision guard
 only catches a shared wallet, not shared ownership. Real Sybil resistance
 for that is §7.2 (stake + slash), not built yet.
+
+### A2's evolutionary generator
+
+`cpu-client/src/sdf_genome.h` maintains a running SDF tree and mutates it
+once per generation — this is the "evolutionary" half of §2 A2; fitness
+*selection* is deliberately not automated here, since the plan puts that in
+human hands (§7.3 curation review: a curator scores and good/bads each
+finished image, feeding back to the creator, who does their own manual
+"breeding" decisions rather than the server driving evolution
+algorithmically).
+
+- **Primitives**: sphere, box, torus.
+- **Domain modifiers**: axis-aligned reflection folds (`foldX/Y/Z`) and
+  modulo domain repetition (`repeatX/Y/Z/XZ`) — both preserve the
+  true-distance property under composition, so the fixed raymarch loop
+  stays correct without per-shader step-size tuning. Domain warps like
+  twist/bend do *not* preserve that property in general and were left out
+  on purpose rather than included with a known correctness caveat.
+- **Combinators**: boolean union / subtract / intersect (exact `min`/`max`
+  formulas).
+- **Mutation**: each generation, one of — jitter a primitive's numeric
+  params, wrap a primitive in a new modifier, unwrap a modifier, change a
+  modifier/boolean's type, or (rarely) replace a whole subtree with a fresh
+  random one — bounded by a max depth/node count so shaders don't grow
+  unbounded over many generations.
+- **Self-validation before upload**: each generated shader is wrapped in
+  the same compute-shader harness gpu-client uses
+  (`shared/shader_harness.h`) and compiled to SPIR-V via `glslangValidator`
+  (`shared/spirv_compile.h`) — a generation that fails this is logged and
+  skipped, never uploaded. This doesn't need Vulkan itself (no GPU
+  dispatch), just the compiler subprocess, so cpu-client links no Vulkan
+  library.
+- **Generation and upload run on separate threads** (`UploadQueue` in
+  `cpu-client/src/main.cpp`), connected by a small thread-safe queue — per
+  §2 A2, "CPU should never idle waiting on upload ACKs."
+
+Verified in a real run: 6 mutated variants (`--count 6`), all compiled
+clean, all uploaded, all rendered correctly by two independent
+`--engine vulkan` workers — 288 render_tasks reached `SUCCESS` with zero
+disputes across the session, 7 genuinely distinct shapes produced.
 
 ## Known simplifications (read before extending)
 
@@ -125,26 +165,32 @@ The server runs migrations on startup and listens on `0.0.0.0:8080`.
 Build and run the clients (Windows, MSVC toolchain):
 
 ```bash
-cd cpu-client && cmake -B build && cmake --build build && build/Debug/cpu-client.exe
+cd cpu-client && cmake -B build && cmake --build build && build/Debug/cpu-client.exe --count 6
 cd gpu-client && cmake -B build && cmake --build build && build/Debug/gpu-client.exe --engine vulkan
 ```
 
+`cpu-client` flags: `--host`, `--port`, `--wallet` (random per-process
+default otherwise), `--count` (generations to produce, default 5),
+`--seed` (RNG seed, for reproducing a specific mutation sequence). Each
+generation is its own job folder, sliced into the same `kTileGridCols` x
+`kTileGridRows` grid (16 tiles by default) as before — queueing **two**
+render_task replicas per tile server-side (32 rows per generation).
+
 Pass `--engine software` to `gpu-client` instead if Vulkan init fails (it
 prints why and suggests this) or you just want to exercise the
-queue/consensus path without a GPU.
+queue/consensus path without a GPU — note this always renders the one
+fixed sphere shader regardless of what the server actually assigned, so it
+won't reflect what cpu-client's generator is producing.
 
-`cpu-client` uploads the one fixed shader sliced into a `kTileGridCols` x
-`kTileGridRows` grid (16 tiles by default, `shared/fixed_test_shader.h`) —
-queueing **two** render_task replicas per tile server-side (32 rows total)
-— and exits. Run `gpu-client` **at least twice** (separate terminals, no
-`--wallet` needed — each gets its own random identity) to see the real
-consensus path on each tile: the first instance to submit a given tile
-parks it in `VERIFYING`, the next instance's submission for that same tile
-triggers the epsilon/step-count compare, and both replicas land on
-`SUCCESS`. Run only one instance and half the replicas (the self-collision
-guard won't let one worker take both copies of a tile) just sit `QUEUED`
-forever waiting for a peer — that's expected, not a bug. Watch the server
-logs (`tracing`) to see it all happen.
+Run `gpu-client` **at least twice** (separate terminals, no `--wallet`
+needed — each gets its own random identity) to see the real consensus path
+on each tile: the first instance to submit a given tile parks it in
+`VERIFYING`, the next instance's submission for that same tile triggers
+the epsilon/step-count compare, and both replicas land on `SUCCESS`. Run
+only one instance and half the replicas (the self-collision guard won't
+let one worker take both copies of a tile) just sit `QUEUED` forever
+waiting for a peer — that's expected, not a bug. Watch the server logs
+(`tracing`) to see it all happen.
 
 ## Repo layout
 
@@ -154,26 +200,32 @@ Matches `master_plan_1.md` §5:
 /server            Rust (Tokio/axum) API gateway, queue mgmt
 /server/verify      consensus + epsilon comparison logic (built and wired into A4 submit)
 /shared/schema      SQL migrations (sqlx-managed)
-/shared             cross-client C++ headers (fixed test shader, JSON/base64/HTTP/wallet-id helpers)
-/cpu-client         C++: shader packager + uploader (scaffold)
-/gpu-client         C++: task poller + two execution engines — real Vulkan
-                    compute (vulkan_compute.*, spirv_compile.*, shader_harness.h)
-                    and the original software-raymarcher fallback
+/shared             cross-client C++ headers: fixed test shader, JSON/base64/HTTP/wallet-id
+                    helpers, and the shader-compile harness (shader_harness.h,
+                    spirv_compile.*) shared between cpu-client's self-validation and
+                    gpu-client's real rendering
+/cpu-client         C++: sdf_genome.h (the real evolutionary generator) + slicer/uploader,
+                    generation and upload on separate threads
+/gpu-client         C++: task poller + two execution engines — real Vulkan compute
+                    (vulkan_compute.*) and the original software-raymarcher fallback
 /gallery, /chain, /appliance   placeholders — not started (A7, Track B)
 ```
 
 ## Next steps, roughly in order
 
-1. A2's real evolutionary generator can now be built for real — the Vulkan
-   engine that was blocking it is verified working end-to-end.
-2. Wire a real C++ crypto library into both clients; retire
+1. Wire a real C++ crypto library into both clients; retire
    `RENDER_POOL_AUTH_DEV_MODE`.
-3. A5 payout ledger, once B1 has at least a stub settlement interface —
+2. A5 payout ledger, once B1 has at least a stub settlement interface —
    `gpu_share_ledger`'s `Shares_Credit` should read naturally off the
    `step_count` already recorded per SUCCESS task.
-4. §7.2 stake + slash, to close the "same operator, two wallets" collusion
+3. §7.2 stake + slash, to close the "same operator, two wallets" collusion
    gap noted above.
-5. Performance follow-up now that correctness is proven: cache compiled
+4. Performance follow-up now that correctness is proven: cache compiled
    pipelines per distinct `glsl_source` instead of recompiling/rebuilding
    on every single tile (`vulkan_compute.h`'s doc comment flags this), and
-   move output buffers to device-local memory with an explicit copy.
+   move output buffers to device-local memory with an explicit copy — this
+   matters more now that shaders actually vary and can't share one cached
+   pipeline across an entire run.
+5. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
+   for organic joins) now that the mutation/codegen/self-validation
+   scaffolding is proven out.

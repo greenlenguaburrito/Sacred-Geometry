@@ -9,7 +9,7 @@ find_package(Vulkan REQUIRED)
 add_executable(gpu-client
     src/main.cpp
     src/vulkan_compute.cpp
-    src/spirv_compile.cpp
+    ../shared/spirv_compile.cpp
     ../shared/http_client.cpp
 )
 

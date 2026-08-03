@@ -5,7 +5,10 @@
 //! before B1 is fully live. `settle()` is a mint operation, not a transfer:
 //! §7.1's emission model is "minted on verified render volume (no
 //! pre-mine)," so there's no pre-funded pool to debit from — every
-//! settlement call brings new Seed into existence for that wallet.
+//! settlement call brings new Fruit into existence for that wallet (`amount`
+//! is denominated in Fruit, the NUMERIC(36,6) whole-token unit — Seed is
+//! the 10^6-per-Fruit atomic subunit per 0006_seed_precision.sql; nothing
+//! here does integer Seed accounting yet, that's still B1 work).
 //!
 //! Lives inside the server crate for now rather than a separate `/chain`
 //! service (see `/chain/README.md`) — extracting it into a real standalone

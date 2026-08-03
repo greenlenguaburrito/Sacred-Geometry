@@ -49,9 +49,11 @@ pub async fn upload(
         return Err((StatusCode::BAD_REQUEST, "manifest must include at least one tile".into()));
     }
 
-    // A5: these fields multiply directly into V_total, which drives what
-    // gets minted at settlement — reject anything out of a sane range
-    // before it ever reaches the payout math, not after.
+    // A5: complexity and resolution multiply directly into V_total, which
+    // drives what gets minted at settlement — reject anything out of a
+    // sane range before it ever reaches the payout math, not after. Tile
+    // count is NOT part of V_total (see payout::create_payout_ledger) —
+    // this cap is purely a distribution/DB-size bound, not a value one.
     if !manifest.shader_complexity_estimate.is_finite()
         || manifest.shader_complexity_estimate <= 0.0
         || manifest.shader_complexity_estimate > state.config.max_shader_complexity_estimate
@@ -144,7 +146,6 @@ pub async fn upload(
         &state.db,
         folder_id,
         &manifest.wallet_address,
-        manifest.tiles.len() as i64,
         manifest.resolution_width,
         manifest.resolution_height,
         manifest.shader_complexity_estimate,

@@ -1,8 +1,13 @@
 //! A5 — PPS payout ledger (+ junk-folder penalty).
 //!
-//! `V_total = tiles * resolution_area * shader_complexity_multiplier`,
-//! split into architect royalty and GPU pool at upload time
-//! (`create_payout_ledger`, called from routes/upload.rs). GPU shares
+//! `V_total = resolution_area * shader_complexity_multiplier`, split into
+//! architect royalty and GPU pool at upload time (`create_payout_ledger`,
+//! called from routes/upload.rs). Deliberately NOT multiplied by tile
+//! count: for a single image, tile count is a work-distribution artifact
+//! (how many pieces it's cut into for parallel rendering), not additional
+//! real content — multiplying by it would let an uploader mint more Fruit
+//! for the same image just by slicing it finer, with zero additional
+//! rendering work actually done. GPU shares
 //! accumulate per verified tile (`record_share_and_settle_if_complete`,
 //! called from routes/worker.rs on every new SUCCESS) using each tile's
 //! already-recorded `step_count` as `Shares_Credit` — Pixel_Count *
@@ -36,8 +41,12 @@ fn internal_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
 }
 
+/// Fruit-to-Seed ratio (10^6 Seed per Fruit — see 0006_seed_precision.sql);
+/// matches the schema's NUMERIC(36,6) columns.
+pub(crate) const SEED_DECIMALS: usize = 6;
+
 fn to_bigdecimal(v: f64) -> Result<BigDecimal, (StatusCode, String)> {
-    BigDecimal::from_str(&format!("{:.18}", v)).map_err(internal_err)
+    BigDecimal::from_str(&format!("{:.*}", SEED_DECIMALS, v)).map_err(internal_err)
 }
 
 /// Called once per job-folder, right after A3's upload handler inserts the
@@ -47,14 +56,13 @@ pub async fn create_payout_ledger(
     db: &PgPool,
     folder_id: Uuid,
     cpu_creator_address: &str,
-    num_tiles: i64,
     resolution_width: i32,
     resolution_height: i32,
     shader_complexity_estimate: f64,
     royalty_share: f64,
 ) -> Result<(), (StatusCode, String)> {
     let resolution_area = (resolution_width as f64) * (resolution_height as f64);
-    let v_total = (num_tiles as f64) * resolution_area * shader_complexity_estimate;
+    let v_total = resolution_area * shader_complexity_estimate;
     let cpu_royalty_amount = to_bigdecimal(v_total * royalty_share)?;
     let gpu_pool_value = to_bigdecimal(v_total * (1.0 - royalty_share))?;
 

@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use bigdecimal::BigDecimal;
 use std::str::FromStr;
 
-use crate::AppState;
+use crate::{payout::SEED_DECIMALS, AppState};
 
 fn internal_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     tracing::error!("internal error: {}", e);
@@ -126,7 +126,7 @@ pub async fn record_strike_and_maybe_slash(state: &AppState, wallet_address: &st
     // be large/precise) stays in BigDecimal rather than round-tripping
     // through f64.
     let slash_fraction_bd =
-        BigDecimal::from_str(&format!("{:.18}", state.config.slash_fraction)).map_err(internal_err)?;
+        BigDecimal::from_str(&format!("{:.*}", SEED_DECIMALS, state.config.slash_fraction)).map_err(internal_err)?;
     let slash_amount = &staked_amount * &slash_fraction_bd;
 
     // Slashed value is burned, not redistributed — it just never comes

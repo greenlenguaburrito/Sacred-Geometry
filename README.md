@@ -185,7 +185,7 @@ and puts real value at risk.
   mechanism testable — §7.2 explicitly says the real amount needs modeling
   against expected per-task payout, not done here.
 
-**Verified for real, the whole cycle**: staked 2000 Seed for a real
+**Verified for real, the whole cycle**: staked 2000 Fruit for a real
 worker with earned balance; manufactured three decisive tiebreak losses
 against a fixed higher-reputation opponent (by directly assigning known
 sibling task pairs and submitting deliberately mismatched pixel data) —

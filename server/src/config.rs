@@ -46,10 +46,19 @@ pub struct GovernanceConfig {
 
     /// Upper bounds on manifest fields that multiply directly into
     /// V_total (§ A5) — without these, an uploader's self-reported
-    /// shader_complexity_estimate/resolution/tile-count controls how much
-    /// gets minted at settlement with no server-side check.
+    /// shader_complexity_estimate/resolution controls how much gets
+    /// minted at settlement with no server-side check.
     pub max_shader_complexity_estimate: f64,
+    /// 16384 = Vulkan's guaranteed minimum `maxImageDimension2D` — the
+    /// largest single-image dimension every conformant GPU in a
+    /// heterogeneous worker pool is guaranteed to support. Going higher
+    /// is only optionally supported per-device and would silently fail
+    /// on some workers' hardware; this is the real ceiling, not padding.
     pub max_resolution_dimension: i32,
+    /// Purely a distribution/DB-size bound — tile count is NOT part of
+    /// V_total (see payout::create_payout_ledger), so raising this has no
+    /// payout implication. Sized for 256px tiles across a full 16384²
+    /// image (64 * 64 = 4096).
     pub max_tiles_per_folder: usize,
 }
 
@@ -69,8 +78,8 @@ impl Default for GovernanceConfig {
             unstake_cooldown_secs: 3600,
             uptime_reward_share: 0.05,
             max_shader_complexity_estimate: 100.0,
-            max_resolution_dimension: 4096,
-            max_tiles_per_folder: 256,
+            max_resolution_dimension: 16384,
+            max_tiles_per_folder: 4096,
         }
     }
 }

@@ -105,3 +105,18 @@ pub struct TaskSubmission {
     /// (collision point is deterministic per the spec's verification rule).
     pub step_count: i64,
 }
+
+/// A worker reporting that its assigned task failed to render (compile
+/// error / hardware crash) — feeds A5's junk-folder penalty (§4/§7). The
+/// server doesn't blindly trust a single report; `payout::handle_task_failure`
+/// only acts once a folder-wide failure fraction crosses the configured
+/// threshold, per the plan's "server-side watcher, not client-reported."
+#[derive(Debug, Deserialize)]
+pub struct TaskFailureReport {
+    pub task_id: Uuid,
+    pub worker_wallet: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+    pub error_message: String,
+}

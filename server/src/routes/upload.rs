@@ -11,7 +11,7 @@ use redis::AsyncCommands;
 use uuid::Uuid;
 
 use crate::models::{UploadManifest, UploadResponse};
-use crate::{auth, redis_queue, sandbox, AppState};
+use crate::{auth, payout, redis_queue, sandbox, AppState};
 
 pub async fn upload(
     State(state): State<AppState>,
@@ -99,6 +99,23 @@ pub async fn upload(
     }
 
     tx.commit().await.map_err(internal_err)?;
+
+    // A5: V_total split into architect royalty + GPU pool, fixed at
+    // creation time. Separate from the render_tasks transaction above —
+    // if this fails, the folder still exists and is renderable, it just
+    // won't have a payout row (caught loudly via internal_err's logging
+    // rather than silently losing the payout).
+    payout::create_payout_ledger(
+        &state.db,
+        folder_id,
+        &manifest.wallet_address,
+        manifest.tiles.len() as i64,
+        manifest.resolution_width,
+        manifest.resolution_height,
+        manifest.shader_complexity_estimate,
+        state.config.cpu_royalty_share,
+    )
+    .await?;
 
     // Postgres is system of record (already committed above); Redis is the
     // fast-poll queue layered on top.

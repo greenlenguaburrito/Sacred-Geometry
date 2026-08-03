@@ -19,8 +19,10 @@ use base64::Engine;
 use chrono::{Duration, Utc};
 use uuid::Uuid;
 
-use crate::models::{TaskAssignment, TaskPollRequest, TaskSubmission, TileBounds, WorkerRegistration};
-use crate::{auth, redis_queue, verify, AppState};
+use crate::models::{
+    TaskAssignment, TaskFailureReport, TaskPollRequest, TaskSubmission, TileBounds, WorkerRegistration,
+};
+use crate::{auth, payout, redis_queue, verify, AppState};
 
 const TASK_TIMEOUT_SECS: i64 = 300;
 /// Bounded retry budget for poll()'s self-collision guard (see its doc
@@ -217,7 +219,7 @@ async fn record_consensus_outcome(db: &sqlx::PgPool, wallet: &str, agreed: bool)
 /// than pick a side arbitrarily, both submissions are discarded and a fresh
 /// replica pair is queued for the same tile. The plan explicitly flags this
 /// exact case as an open decision (§7.4); this is the documented choice.
-async fn requeue_fresh_replica_pair(
+pub(crate) async fn requeue_fresh_replica_pair(
     state: &AppState,
     shader_id: Uuid,
     tile: (i32, i32, i32, i32),
@@ -355,6 +357,14 @@ pub async fn submit(
             record_consensus_outcome(&state.db, &sibling_worker, true)
                 .await
                 .map_err(internal_err)?;
+
+            // A5: both workers genuinely did the verified work on a Match,
+            // so both get credited — see payout/mod.rs's doc comment for
+            // why that differs from the decisive-tiebreak case below.
+            payout::record_share_and_settle_if_complete(&state, sub.task_id, &sub.worker_wallet, sub.step_count)
+                .await?;
+            payout::record_share_and_settle_if_complete(&state, sibling_task_id, &sibling_worker, sibling_step_count)
+                .await?;
         }
         verify::ConsensusResult::RgbMismatch | verify::ConsensusResult::StepCountMismatch => {
             let my_rep = get_reputation(&state.db, &sub.worker_wallet).await.map_err(internal_err)?;
@@ -378,6 +388,8 @@ pub async fn submit(
                 record_consensus_outcome(&state.db, &sibling_worker, false)
                     .await
                     .map_err(internal_err)?;
+                payout::record_share_and_settle_if_complete(&state, sub.task_id, &sub.worker_wallet, sub.step_count)
+                    .await?;
             } else if their_rep > my_rep {
                 sqlx::query("UPDATE render_tasks SET status = 'SUCCESS' WHERE task_id = $1")
                     .bind(sibling_task_id)
@@ -395,6 +407,8 @@ pub async fn submit(
                 record_consensus_outcome(&state.db, &sub.worker_wallet, false)
                     .await
                     .map_err(internal_err)?;
+                payout::record_share_and_settle_if_complete(&state, sibling_task_id, &sibling_worker, sibling_step_count)
+                    .await?;
             } else {
                 sqlx::query("UPDATE render_tasks SET status = 'DISPUTED' WHERE task_id = $1 OR task_id = $2")
                     .bind(sub.task_id)
@@ -408,6 +422,54 @@ pub async fn submit(
     }
 
     touch_worker(&state, &sub.worker_wallet).await.map_err(internal_err)?;
+    Ok(StatusCode::OK)
+}
+
+/// A worker reports its assigned task failed to render (compile error /
+/// hardware crash) instead of letting it silently time out — feeds A5's
+/// junk-folder penalty (payout::handle_task_failure) with a real signal
+/// instead of only ever inferring "something's wrong" from a timeout, which
+/// can't distinguish a bad shader from a merely slow/offline worker.
+pub async fn report_failure(
+    State(state): State<AppState>,
+    Json(report): Json<TaskFailureReport>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    auth::check_min_version(&report.client_version, state.config.min_client_version)
+        .map_err(|e| (StatusCode::UPGRADE_REQUIRED, e.to_string()))?;
+
+    auth::verify_signed_request(
+        &report.worker_wallet,
+        &report.public_key_hex,
+        &report.signature,
+        format!("failure:{}", report.task_id).as_bytes(),
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    let updated =
+        sqlx::query("UPDATE render_tasks SET status = 'FAILED' WHERE task_id = $1 AND assigned_worker = $2 AND status = 'ASSIGNED'")
+            .bind(report.task_id)
+            .bind(&report.worker_wallet)
+            .execute(&state.db)
+            .await
+            .map_err(internal_err)?;
+
+    if updated.rows_affected() == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "task is not currently ASSIGNED to this worker (already timed out, submitted, or unknown task_id)".into(),
+        ));
+    }
+
+    tracing::warn!(
+        task_id = %report.task_id,
+        worker = %report.worker_wallet,
+        error = %report.error_message,
+        "worker reported a render failure"
+    );
+
+    payout::handle_task_failure(&state, report.task_id).await?;
+    touch_worker(&state, &report.worker_wallet).await.map_err(internal_err)?;
+
     Ok(StatusCode::OK)
 }
 

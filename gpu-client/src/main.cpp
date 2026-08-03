@@ -223,7 +223,20 @@ int main(int argc, char** argv) {
 
             if (!renderResult.ok) {
                 std::cerr << "gpu-client: Vulkan render failed for task " << task_id << ": " << renderResult.error
-                          << " (leaving task assigned — it will time out and get reassigned)\n";
+                          << "\n";
+
+                std::ostringstream failBody;
+                failBody << "{"
+                         << "\"task_id\":\"" << task_id << "\","
+                         << "\"worker_wallet\":\"" << wallet_address << "\","
+                         << "\"public_key_hex\":\"\","
+                         << "\"signature\":\"\","
+                         << "\"client_version\":\"0.1.0\","
+                         << "\"error_message\":\"" << json_min::escape(renderResult.error) << "\""
+                         << "}";
+                HttpResponse failResp = http_post_json(host, port, L"/worker/report-failure", failBody.str());
+                std::cerr << "gpu-client: reported failure -> " << failResp.status_code << " " << failResp.body
+                          << "\n";
                 continue;
             }
             pixels = std::move(renderResult.pixelsRgb);

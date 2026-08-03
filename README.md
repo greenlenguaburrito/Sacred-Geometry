@@ -14,8 +14,9 @@ verify loop end-to-end before the economic layer (A5+) or Track B
 | A2 — CPU architect client | **Built and verified end-to-end**: a real mutation-based SDF generator (`cpu-client/src/sdf_genome.h`) produces varied shaders — sphere/box/torus primitives, axis folds, modulo repetition, boolean union/subtract/intersect — self-validates each one by actually compiling it (`glslangValidator`, same as gpu-client) before upload, and runs generation and upload on separate threads so a slow POST never stalls the next mutation. In one test run: 6 mutated variants (7 distinct shapes total this session), all compiled clean, all uploaded, all rendered correctly by real Vulkan workers |
 | A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
 | A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily). **Real GPU execution, verified end-to-end**: `gpu-client --engine vulkan` (default) compiles whatever GLSL the server assigns to SPIR-V and runs it as a genuine headless Vulkan compute shader on real GPU hardware (AMD Radeon RX 570) — two independent `gpu-client` processes rendered all 16 tiles of a 64x64 grid, agreed exactly on RGB + step count for every one, and all 32 render_tasks reached `SUCCESS` with zero disputes |
-| A5 (payout), A6 (stitch/curation), A7 (gallery) | Not built |
-| Track B (token, hardware appliance) | Not built — B1's wallet/address format is still a placeholder (see below) |
+| A5 — payout ledger | **Built and verified against real render runs**: `V_total = tiles * resolution_area * shader_complexity` split into architect royalty and GPU pool at upload time (`payout::create_payout_ledger`); GPU shares accumulate per verified tile using its `step_count`; folder settlement is an atomic OPEN->PROCESSING claim (no polling loop) once every tile has a SUCCESS; junk-folder penalty (>=50% of a folder's render_tasks FAILED -> `DISPUTED` + blacklist) fed by a real `/worker/report-failure` endpoint, not just timeout guessing. Runs against `server/src/chain.rs`, a minimal internal B1 stub (mint-on-settle, no pre-mine, per §7.1) — real Track B settlement is still not built |
+| A6 (stitch/curation), A7 (gallery) | Not built |
+| Track B (token, hardware appliance) | Not built beyond A5's internal stub ledger (`server/src/chain.rs`) — B1's real wallet/address format and chain design are still placeholders (see below) |
 
 ### Multiple GPUs / multiple workers per operator
 
@@ -80,6 +81,52 @@ Verified in a real run: 6 mutated variants (`--count 6`), all compiled
 clean, all uploaded, all rendered correctly by two independent
 `--engine vulkan` workers — 288 render_tasks reached `SUCCESS` with zero
 disputes across the session, 7 genuinely distinct shapes produced.
+
+### A5's payout ledger
+
+`server/src/payout/mod.rs` implements the actual PPS split described in §2
+A5, running against `server/src/chain.rs` — a deliberately minimal internal
+ledger (`token_balances`/`token_transactions`), not Track B's real
+settlement layer. `settle()` mints rather than transfers, matching §7.1's
+"minted on verified render volume (no pre-mine)": there's no pre-funded
+pool to escrow from, so nothing needs debiting ahead of time.
+
+- **At upload time**: `V_total = tiles * resolution_area *
+  shader_complexity_estimate`, split into `cpu_royalty_amount` (governance
+  config's `cpu_royalty_share`, default 15%) and a fixed `gpu_pool_value`
+  for the rest.
+- **Per verified tile**: the winning worker(s)' `step_count` is recorded in
+  `gpu_share_ledger` as their share credit — both workers get credited on
+  a consensus Match (both genuinely did the verified work); only the
+  winner does on a decisive §7.4 reputation tiebreak. A real design choice
+  the plan doesn't fully resolve, made explicit rather than left implicit.
+- **Settlement is atomic, not polled**: "folder complete" means every
+  distinct tile (by bounds, not `tile_group_id` — see below) has at least
+  one SUCCESS row. The claim itself is a single `UPDATE ... WHERE
+  folder_status = 'OPEN'` — only one concurrent caller ever wins it, which
+  is what makes double-payout races impossible without a lock.
+- **Junk-folder penalty, with a real signal feeding it**: gpu-client now
+  calls a new `/worker/report-failure` endpoint when a Vulkan render
+  actually fails, instead of just silently letting the task time out.
+  `payout::handle_task_failure` marks that render_task `FAILED` and checks
+  the folder's failed-fraction against `junk_folder_crash_threshold`
+  (§7.9, default 50%): below it, a fresh replica pair is queued for that
+  same tile (the original tile_group is left as-is, which is why folder
+  completion has to be checked by tile bounds — a tile can end up spanning
+  more than one `tile_group_id` after a retry); at/above it, the folder is
+  marked `DISPUTED` (its royalty simply never gets minted — "burning" a
+  mint that was never pre-funded just means not calling `settle()`) and
+  the creator wallet is blacklisted.
+
+**Verified for real, both branches**: uploaded a 1-tile job, reported one
+of its two render_tasks FAILED (50% — at threshold) — folder went
+`DISPUTED`, creator blacklisted, a subsequent upload from that wallet
+correctly got rejected with 403. Separately uploaded a 4-tile (8-task) job
+and reported one failure (12.5% — below threshold) — that render_task went
+`FAILED` and a fresh replica pair was queued for its tile, folder stayed
+`OPEN`. And on the happy path: two real render runs settled correctly —
+royalty and GPU-reward amounts in `token_balances` matched the expected
+`V_total` split exactly.
 
 ## Known simplifications (read before extending)
 
@@ -199,6 +246,8 @@ Matches `master_plan_1.md` §5:
 ```
 /server            Rust (Tokio/axum) API gateway, queue mgmt
 /server/verify      consensus + epsilon comparison logic (built and wired into A4 submit)
+/server/payout      A5 PPS payout ledger + junk-folder penalty (built)
+/server/chain.rs    B1 stub settlement ledger (mint-on-settle) — internal only, not real Track B
 /shared/schema      SQL migrations (sqlx-managed)
 /shared             cross-client C++ headers: fixed test shader, JSON/base64/HTTP/wallet-id
                     helpers, and the shader-compile harness (shader_harness.h,
@@ -213,19 +262,19 @@ Matches `master_plan_1.md` §5:
 
 ## Next steps, roughly in order
 
-1. Wire a real C++ crypto library into both clients; retire
-   `RENDER_POOL_AUTH_DEV_MODE`.
-2. A5 payout ledger, once B1 has at least a stub settlement interface —
-   `gpu_share_ledger`'s `Shares_Credit` should read naturally off the
-   `step_count` already recorded per SUCCESS task.
-3. §7.2 stake + slash, to close the "same operator, two wallets" collusion
-   gap noted above.
-4. Performance follow-up now that correctness is proven: cache compiled
+1. §7.2 stake + slash, to close the "same operator, two wallets" collusion
+   gap noted above — the natural next layer on top of A5's ledger and A4's
+   reputation tracking, both now real.
+2. Wire a real C++ crypto library into both clients; retire
+   `RENDER_POOL_AUTH_DEV_MODE`. (Decided: a self-custodial wallet CLI, not
+   an approval-relay app — see the collusion/custody discussion this
+   session. Deferred for now.)
+3. Performance follow-up now that correctness is proven: cache compiled
    pipelines per distinct `glsl_source` instead of recompiling/rebuilding
    on every single tile (`vulkan_compute.h`'s doc comment flags this), and
    move output buffers to device-local memory with an explicit copy — this
    matters more now that shaders actually vary and can't share one cached
    pipeline across an entire run.
-5. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
+4. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
    for organic joins) now that the mutation/codegen/self-validation
    scaffolding is proven out.

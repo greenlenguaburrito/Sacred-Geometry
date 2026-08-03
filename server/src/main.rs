@@ -1,7 +1,9 @@
 mod auth;
+mod chain;
 mod config;
 mod db;
 mod models;
+mod payout;
 mod redis_queue;
 mod routes;
 mod sandbox;
@@ -59,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/worker/register", post(routes::worker::register))
         .route("/worker/poll", post(routes::worker::poll))
         .route("/worker/submit", post(routes::worker::submit))
+        .route("/worker/report-failure", post(routes::worker::report_failure))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 

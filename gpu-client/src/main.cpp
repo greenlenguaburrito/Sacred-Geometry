@@ -188,11 +188,13 @@ int main(int argc, char** argv) {
         }
 
         std::string task_id = json_min::extract_string_field(pollResp.body, "task_id");
-        // NOTE: extract_string_field is a naive (non-escape-aware) scan —
+        // NOTE: extract_string_field unescapes \n etc. back to real
+        // characters (needed for glsl_source to compile at all — see
+        // json_min.h) but is still a naive scan for the *closing* quote —
         // safe here only because fixed_test_shader.h's GLSL contains no
-        // literal `"` characters to be mis-parsed as the string's end. See
-        // json_min.h's doc comment; a real JSON library replaces this once
-        // architect shaders can contain arbitrary text.
+        // literal `"` character to be mis-parsed as the string's end. A
+        // real JSON library replaces this once architect shaders can
+        // contain arbitrary text.
         std::string glsl_source = json_min::extract_string_field(pollResp.body, "glsl_source");
         long x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         bool have_bounds = json_min::extract_int_field(pollResp.body, "x1", x1) &&

@@ -24,6 +24,27 @@ pub enum SandboxViolation {
 static FOR_LOOP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"for\s*\([^;]*;[^<>=!]*[<>]=?\s*([0-9]+)[^)]*\)").unwrap());
 static FOR_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfor\s*\(").unwrap());
+static DEFINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([0-9]+)\s*$").unwrap());
+
+/// Expands simple single-token numeric `#define NAME N` macros before the
+/// loop-bound check below runs — without this, `#define MAX_STEPS 64` +
+/// `for (...; i < MAX_STEPS; ...)` (exactly what shared/fixed_test_shader.h
+/// does) reads as an unbounded loop and gets rejected, since the bound
+/// isn't a literal in the source text. Deliberately narrow: only whole-line
+/// single-numeric-literal defines are expanded; function-like macros or
+/// multi-token expressions are left alone and still treated as unbounded
+/// if used as a loop bound, which is the safe default.
+fn expand_simple_defines(source: &str) -> String {
+    let mut expanded = source.to_string();
+    for caps in DEFINE_RE.captures_iter(source) {
+        let name = &caps[1];
+        let value = &caps[2];
+        let ident_re = Regex::new(&format!(r"\b{}\b", regex::escape(name))).unwrap();
+        expanded = ident_re.replace_all(&expanded, value).into_owned();
+    }
+    expanded
+}
 
 // No filesystem/network/external-call primitives should ever be reachable
 // from GLSL, but the plan is explicit that this must be verified against
@@ -47,10 +68,12 @@ pub fn check_glsl_source(source: &str, max_loop_iterations: u32) -> Result<(), S
         }
     }
 
-    let all_for_loops = FOR_KEYWORD_RE.find_iter(source).count();
+    let expanded = expand_simple_defines(source);
+
+    let all_for_loops = FOR_KEYWORD_RE.find_iter(&expanded).count();
     let mut bounded_loops_seen = 0;
 
-    for caps in FOR_LOOP_RE.captures_iter(source) {
+    for caps in FOR_LOOP_RE.captures_iter(&expanded) {
         bounded_loops_seen += 1;
         let bound: u32 = caps[1].parse().unwrap_or(u32::MAX);
         if bound > max_loop_iterations {
@@ -91,6 +114,24 @@ mod tests {
     #[test]
     fn rejects_unbounded_loop() {
         let src = "void main() { for (int i = 0; i < n; i++) {} }";
+        assert!(matches!(
+            check_glsl_source(src, 256),
+            Err(SandboxViolation::LoopCapExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_define_bounded_loop() {
+        // Regression test: shared/fixed_test_shader.h's actual pattern
+        // (`#define MAX_STEPS 64` + `for (...; i < MAX_STEPS; ...)`) was
+        // rejected as unbounded until expand_simple_defines was added.
+        let src = "#define MAX_STEPS 64\nvoid main() { for (int i = 0; i < MAX_STEPS; i++) {} }";
+        assert!(check_glsl_source(src, 256).is_ok());
+    }
+
+    #[test]
+    fn still_rejects_define_bound_over_cap() {
+        let src = "#define MAX_STEPS 10000\nvoid main() { for (int i = 0; i < MAX_STEPS; i++) {} }";
         assert!(matches!(
             check_glsl_source(src, 256),
             Err(SandboxViolation::LoopCapExceeded(_))

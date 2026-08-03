@@ -6,10 +6,19 @@
 // A2's real evolutionary GLSL generator (spatial folding, modulo repetition,
 // boolean ops) isn't built yet — this is one fixed, hand-written sphere-SDF
 // shader so the queue -> render -> verify loop can be validated end-to-end
-// first. gpu-client's software raymarcher (main.cpp) re-implements this
-// exact same math in C++ rather than interpreting GLSL at runtime (no GLSL
-// interpreter/Vulkan pipeline in this scaffold pass) — keep the two in sync
-// if you edit either one.
+// first.
+//
+// gpu-client has two execution engines for it (main.cpp's --engine flag):
+//   - vulkan (default): this exact GLSL runs as a real compute shader via
+//     shader_harness.h + vulkan_compute.h — genuine GPU execution.
+//   - software: a hand-written C++ raymarcher (main.cpp) that mirrors this
+//     shader's math, for machines without a working Vulkan setup. Keep the
+//     two in sync if you edit either one.
+//
+// `mainImage`'s signature (out vec4 fragColor, out int fragSteps, in vec2
+// fragCoord, in vec2 resolution) is the contract shader_harness.h's compute
+// wrapper calls into — see its doc comment for why fragSteps has to be an
+// explicit out-param rather than something the harness infers.
 
 namespace fixed_test_shader {
 
@@ -52,7 +61,7 @@ vec3 rayDir(vec2 uv, vec3 camPos, vec3 lookAt) {
     return normalize(uv.x * right + uv.y * up + 1.5 * forward);
 }
 
-void mainImage(out vec4 fragColor, in vec2 fragCoord, in vec2 resolution) {
+void mainImage(out vec4 fragColor, out int fragSteps, in vec2 fragCoord, in vec2 resolution) {
     vec2 uv = (fragCoord - 0.5 * resolution) / resolution.y;
     vec3 camPos = vec3(0.0, 0.0, -3.0);
     vec3 rd = rayDir(uv, camPos, vec3(0.0));
@@ -66,6 +75,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord, in vec2 resolution) {
         dO += dS;
         if (dO > MAX_DIST || dS < SURF_DIST) break;
     }
+    fragSteps = steps;
 
     if (dO < MAX_DIST) {
         vec3 p = camPos + rd * dO;

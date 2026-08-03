@@ -1,18 +1,19 @@
-// A4 — GPU Worker Client (vertical-slice scaffold).
+// A4 — GPU Worker Client.
 //
-// Real headless Vulkan/OpenGL rendering (master_plan_1.md §2 A4) isn't
-// built here — that needs an actual GPU pipeline and a GLSL
-// compiler/interpreter, well beyond a scaffold pass. Instead this client
-// implements a software raymarcher in plain C++ that reimplements the exact
-// same math as shared/fixed_test_shader.h's fixed sphere-SDF shader, so the
-// queue -> render -> verify loop (§6) can be validated end-to-end with a
-// real (if CPU-rendered) image instead of dummy pixels.
+// Two execution engines, chosen with --engine (default: vulkan):
 //
-// No redundant two-worker consensus here (single worker in this slice) —
-// server/src/routes/worker.rs::submit accepts the assigned worker's
-// submission directly. server/src/verify/mod.rs already implements and
-// unit-tests the real epsilon/step-count comparison for when a second
-// worker is wired in.
+//   vulkan (default) — real headless GPU execution. The GLSL the server
+//   hands back for a task is compiled to SPIR-V (glslangValidator) and run
+//   as an actual Vulkan compute shader (vulkan_compute.h) — genuine GPU
+//   execution of whatever shader was actually assigned, not a stand-in.
+//   BUILD STATUS: written without a C++ compiler or the Vulkan SDK
+//   available to check it against — see vulkan_compute.h's doc comment.
+//
+//   software — the original scaffold fallback: a hand-written C++
+//   raymarcher that mirrors shared/fixed_test_shader.h's math directly, for
+//   machines without a working Vulkan setup. It always renders that one
+//   fixed shader regardless of what glsl_source the server actually sent —
+//   fine for exercising the queue/consensus machinery, not a real renderer.
 //
 // Auth note: see cpu-client/src/main.cpp — no client-side signing yet,
 // requires RENDER_POOL_AUTH_DEV_MODE=1 on the server.
@@ -22,6 +23,7 @@
 #include "base64_min.h"
 #include "http_client.h"
 #include "wallet_id.h"
+#include "vulkan_compute.h"
 
 #include <windows.h>
 #include <cmath>
@@ -115,6 +117,7 @@ int main(int argc, char** argv) {
     // identity. Pass --wallet explicitly for a stable, reusable identity
     // across restarts.
     std::string wallet_address = wallet_id::generate_default_wallet_address();
+    std::string engine = "vulkan";
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string flag = argv[i];
@@ -122,6 +125,30 @@ int main(int argc, char** argv) {
         if (flag == "--host") host = to_wstring_ascii(value);
         else if (flag == "--port") port = std::atoi(value.c_str());
         else if (flag == "--wallet") wallet_address = value;
+        else if (flag == "--engine") engine = value;
+    }
+
+    if (engine != "vulkan" && engine != "software") {
+        std::cerr << "gpu-client: unknown --engine \"" << engine << "\" (expected vulkan or software)\n";
+        return 1;
+    }
+
+    // Constructed unconditionally so its constructor's Vulkan init attempt
+    // (or lack thereof, if --engine software) has already run before we
+    // touch the network — cheap, and means a bad Vulkan setup is reported
+    // immediately rather than after registering with the server.
+    VulkanComputeRenderer vulkanRenderer;
+    if (engine == "vulkan" && !vulkanRenderer.isReady()) {
+        std::cerr << "gpu-client: --engine vulkan requested but Vulkan init failed: " << vulkanRenderer.initError()
+                  << "\n"
+                  << "gpu-client: is the Vulkan SDK / a Vulkan-capable driver installed? "
+                     "Falling back with --engine software still works for exercising the queue/consensus path.\n";
+        return 1;
+    }
+    if (engine == "vulkan") {
+        std::cout << "gpu-client: using --engine vulkan (real GPU compute execution)\n";
+    } else {
+        std::cout << "gpu-client: using --engine software (fixed-shader-only fallback, no GPU required)\n";
     }
 
     // §7.5 capability probe: a real implementation times a benchmark render
@@ -161,13 +188,19 @@ int main(int argc, char** argv) {
         }
 
         std::string task_id = json_min::extract_string_field(pollResp.body, "task_id");
+        // NOTE: extract_string_field is a naive (non-escape-aware) scan —
+        // safe here only because fixed_test_shader.h's GLSL contains no
+        // literal `"` characters to be mis-parsed as the string's end. See
+        // json_min.h's doc comment; a real JSON library replaces this once
+        // architect shaders can contain arbitrary text.
+        std::string glsl_source = json_min::extract_string_field(pollResp.body, "glsl_source");
         long x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         bool have_bounds = json_min::extract_int_field(pollResp.body, "x1", x1) &&
                             json_min::extract_int_field(pollResp.body, "y1", y1) &&
                             json_min::extract_int_field(pollResp.body, "x2", x2) &&
                             json_min::extract_int_field(pollResp.body, "y2", y2);
 
-        if (task_id.empty() || !have_bounds) {
+        if (task_id.empty() || glsl_source.empty() || !have_bounds) {
             std::cerr << "gpu-client: could not parse poll response: " << pollResp.body << "\n";
             idlePolls++;
             Sleep(1000);
@@ -176,21 +209,35 @@ int main(int argc, char** argv) {
         idlePolls = 0;
 
         std::cout << "gpu-client: rendering task " << task_id << " tile (" << x1 << "," << y1 << ")-(" << x2 << ","
-                  << y2 << ")\n";
+                  << y2 << ") via --engine " << engine << "\n";
 
         std::vector<float> pixels;
-        pixels.reserve(static_cast<size_t>(x2 - x1) * static_cast<size_t>(y2 - y1) * 3);
         long long totalSteps = 0;
 
-        for (long py = y1; py < y2; py++) {
-            for (long px = x1; px < x2; px++) {
-                PixelResult pr = renderPixel(static_cast<int>(px), static_cast<int>(py),
-                                              fixed_test_shader::kResolutionWidth,
-                                              fixed_test_shader::kResolutionHeight);
-                pixels.push_back(pr.r);
-                pixels.push_back(pr.g);
-                pixels.push_back(pr.b);
-                totalSteps += pr.steps;
+        if (engine == "vulkan") {
+            VulkanComputeRenderer::RenderResult renderResult = vulkanRenderer.renderTile(
+                glsl_source, fixed_test_shader::kResolutionWidth, fixed_test_shader::kResolutionHeight,
+                static_cast<int>(x1), static_cast<int>(y1), static_cast<int>(x2), static_cast<int>(y2));
+
+            if (!renderResult.ok) {
+                std::cerr << "gpu-client: Vulkan render failed for task " << task_id << ": " << renderResult.error
+                          << " (leaving task assigned — it will time out and get reassigned)\n";
+                continue;
+            }
+            pixels = std::move(renderResult.pixelsRgb);
+            totalSteps = renderResult.totalSteps;
+        } else {
+            pixels.reserve(static_cast<size_t>(x2 - x1) * static_cast<size_t>(y2 - y1) * 3);
+            for (long py = y1; py < y2; py++) {
+                for (long px = x1; px < x2; px++) {
+                    PixelResult pr = renderPixel(static_cast<int>(px), static_cast<int>(py),
+                                                  fixed_test_shader::kResolutionWidth,
+                                                  fixed_test_shader::kResolutionHeight);
+                    pixels.push_back(pr.r);
+                    pixels.push_back(pr.g);
+                    pixels.push_back(pr.b);
+                    totalSteps += pr.steps;
+                }
             }
         }
 

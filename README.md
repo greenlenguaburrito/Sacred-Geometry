@@ -13,7 +13,7 @@ verify loop end-to-end before the economic layer (A5+) or Track B
 | A1 — core server skeleton | Built: axum REST API, Postgres + Redis wiring, health check, version-check, governance config (§7.9) |
 | A2 — CPU architect client | Scaffolded: fixed test shader only (no real evolutionary generator — see below on why that's genuinely blocked, not just undone), but the tile-grid slicer is real and packages + uploads one job folder with multiple tiles |
 | A3 — ingestion & queue | Built: manifest parsing, §4 sandbox pass (loop cap, forbidden primitives), §7.7 rate limit, §4 wallet blacklist. Queues **two** replica render_tasks per tile (`tile_group_id`), one per worker, per the spec's "routed to two independent random workers" |
-| A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily) |
+| A4 — GPU worker + verify | Built, with real consensus wired in: register/poll/submit, timeout/failover reaper, `server/src/verify`'s epsilon/step-count comparison runs on the second replica's submission, §7.4 reputation-based tiebreak on disagreement (true ties re-queue a fresh pair rather than picking a side arbitrarily). **Real GPU execution**: gpu-client's `--engine vulkan` (default) compiles whatever GLSL the server actually assigns to SPIR-V and runs it as a genuine headless Vulkan compute shader — see below, this is the part most in need of a real build+debug pass |
 | A5 (payout), A6 (stitch/curation), A7 (gallery) | Not built |
 | Track B (token, hardware appliance) | Not built — B1's wallet/address format is still a placeholder (see below) |
 
@@ -51,34 +51,54 @@ for that is §7.2 (stake + slash), not built yet.
   only, never enable this in a real deployment.** Wiring a vetted C++ crypto
   library (libsodium, etc.) into cpu-client/gpu-client is the next step
   before this flag can go away.
-- **No real GPU rendering, and this is why A2's real generator isn't built
-  either.** gpu-client runs a software raymarcher in plain C++ that mirrors
-  the one fixed test shader's math (`shared/fixed_test_shader.h`) instead of
-  a real headless Vulkan/OpenGL pipeline — there's no GLSL interpreter here.
-  That's fine for validating the queue/tile/consensus machinery, but it
-  means A2's real evolutionary generator (different SDF combinations per
-  shader) can't be usefully built yet either: gpu-client would keep
-  rendering the same hardcoded sphere regardless of what shader it was
-  actually handed, silently producing wrong images for anything but that
-  one shader. Real shader diversity needs A4 to have genuine GLSL execution
-  first — a materially bigger build than this scaffold pass, flagged here
-  rather than started without sign-off.
-- **The C++ clients are unverified.** This dev environment has no C++
-  compiler, CMake, or Docker installed, so `cpu-client`/`gpu-client` have
-  not been compiled or run — only the Rust server has (`cargo check`,
-  `cargo test`, both pass). Build them on a machine with MSVC or a
-  Windows SDK before trusting them.
+- **The Vulkan compute engine (`gpu-client --engine vulkan`, the default) is
+  a genuine headless GPU implementation, not a stand-in — but it was
+  written with no C++ compiler and no Vulkan SDK available to check it
+  against.** `gpu-client/src/vulkan_compute.{h,cpp}` follows the standard
+  headless-compute call sequence and `gpu-client/src/spirv_compile.cpp`
+  shells out to `glslangValidator` (Khronos' real compiler — not a
+  hand-written one) for GLSL→SPIR-V, but **none of it has ever been
+  compiled or run against a real driver.** Treat it as a structured first
+  draft needing a real build+debug pass, not verified-working code.
+  `--engine software` (the previous behavior: a hand-written C++
+  raymarcher that only ever renders the one fixed test shader, ignoring
+  whatever GLSL the server actually sent) is kept around as a fallback for
+  machines without a working Vulkan setup.
+- **The C++ clients are unverified beyond that.** This dev environment
+  currently has no C++ compiler, CMake, Vulkan SDK, or Docker installed, so
+  nothing in `cpu-client`/`gpu-client` has been compiled or run — only the
+  Rust server has (`cargo check`, `cargo test`, both pass). See "Running
+  it" below for what to install; once that's on the machine this was
+  authored from, it can actually be built and debugged for real instead of
+  reasoned about blind.
 - **Job folders are one JSON POST, not a real multipart archive upload** —
   reasonable for a single-shader manifest, revisit if a folder needs to
   carry multiple files.
 - **`VARCHAR(42)` wallet addresses are a placeholder**, inherited from the
   original spec's Ethereum-style sizing assumption. Track B (B1) hasn't
   settled this network's real address format yet.
+- **Floating-point determinism across different GPU vendors/drivers is a
+  real, unresolved risk, not something this build fixes.** The spec's
+  redundant-consensus design assumes two workers raymarching the same
+  shader hit the same step count exactly ("collision point is
+  deterministic"). That's true on identical hardware/drivers; it is not
+  guaranteed across e.g. an NVIDIA vs. an AMD vs. an Intel integrated GPU,
+  where floating-point non-associativity can legitimately produce a
+  slightly different step count for two *honest* workers. Right now that
+  would just look like a consensus mismatch resolved by the §7.4 reputation
+  tiebreak — worth knowing this can happen without either worker
+  misbehaving, before reading a real disagreement rate as a fraud signal.
 
 ## Running it
 
-Requires Docker (for Postgres/Redis) and Rust (`cargo`) at minimum; a C++
-toolchain + CMake only if you also want to build the clients.
+Requires Docker (for Postgres/Redis) and Rust (`cargo`) at minimum.
+To build the clients: CMake + a C++17 compiler (MSVC via Visual Studio
+Build Tools). To build/run `gpu-client` with `--engine vulkan` (the
+default) specifically: the
+[Vulkan SDK](https://vulkan.lunarg.com/sdk/home) installed, with
+`glslangValidator.exe` on PATH (it ships with the SDK) — `find_package(Vulkan
+REQUIRED)` in `gpu-client/CMakeLists.txt` will fail the CMake configure step
+without it. `--engine software` needs none of that, only the C++ compiler.
 
 ```bash
 docker compose up -d
@@ -99,8 +119,12 @@ Build and run the clients (Windows, MSVC toolchain):
 
 ```bash
 cd cpu-client && cmake -B build && cmake --build build && build/Debug/cpu-client.exe
-cd gpu-client && cmake -B build && cmake --build build && build/Debug/gpu-client.exe
+cd gpu-client && cmake -B build && cmake --build build && build/Debug/gpu-client.exe --engine vulkan
 ```
+
+Pass `--engine software` to `gpu-client` instead if Vulkan init fails (it
+prints why and suggests this) or you just want to exercise the
+queue/consensus path without a GPU.
 
 `cpu-client` uploads the one fixed shader sliced into a `kTileGridCols` x
 `kTileGridRows` grid (16 tiles by default, `shared/fixed_test_shader.h`) —
@@ -125,20 +149,31 @@ Matches `master_plan_1.md` §5:
 /shared/schema      SQL migrations (sqlx-managed)
 /shared             cross-client C++ headers (fixed test shader, JSON/base64/HTTP/wallet-id helpers)
 /cpu-client         C++: shader packager + uploader (scaffold)
-/gpu-client         C++: software raymarcher + task poller (scaffold)
+/gpu-client         C++: task poller + two execution engines — real Vulkan
+                    compute (vulkan_compute.*, spirv_compile.*, shader_harness.h)
+                    and the original software-raymarcher fallback
 /gallery, /chain, /appliance   placeholders — not started (A7, Track B)
 ```
 
 ## Next steps, roughly in order
 
-1. Wire a real C++ crypto library into both clients; retire
+1. **Build and debug the Vulkan engine for real** on a machine with the
+   Vulkan SDK — this is the single biggest piece of unverified code in the
+   repo right now. Likely first failure points, roughly most-to-least
+   likely: `glslangValidator` not on PATH, a `VkResult` mismatch somewhere
+   in `vulkan_compute.cpp`'s call sequence, or a push-constant/SSBO layout
+   mismatch between the C++ `PushConstants` struct and the GLSL harness.
+2. Once that works: A2's real evolutionary generator can finally produce
+   varied shaders and actually get rendered correctly — it was blocked on
+   exactly this.
+3. Wire a real C++ crypto library into both clients; retire
    `RENDER_POOL_AUTH_DEV_MODE`.
-2. Real GLSL execution in gpu-client (headless Vulkan/OpenGL, or at minimum
-   a GLSL interpreter) — the actual blocker on A2's evolutionary generator,
-   not a scaffolding gap. A bigger build than anything so far; worth a
-   deliberate scope decision before starting, not a default next step.
-3. A5 payout ledger, once B1 has at least a stub settlement interface —
+4. A5 payout ledger, once B1 has at least a stub settlement interface —
    `gpu_share_ledger`'s `Shares_Credit` should read naturally off the
    `step_count` already recorded per SUCCESS task.
-4. §7.2 stake + slash, to close the "same operator, two wallets" collusion
+5. §7.2 stake + slash, to close the "same operator, two wallets" collusion
    gap noted above.
+6. Performance follow-up once correctness is proven: cache compiled
+   pipelines per distinct `glsl_source` instead of recompiling/rebuilding
+   on every single tile (`vulkan_compute.h`'s doc comment flags this), and
+   move output buffers to device-local memory with an explicit copy.

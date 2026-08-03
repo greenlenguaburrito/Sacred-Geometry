@@ -1,4 +1,5 @@
 /server/target
+/chain/wallet-cli/target
 /cpu-client/build
 /gpu-client/build
 *.pdb

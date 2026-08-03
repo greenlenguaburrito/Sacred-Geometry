@@ -1,10 +1,12 @@
-//! Placeholder wallet-address auth (A1). Real funds movement never happens
-//! here — just identity, per §2 A1: "no funds movement yet, just identity."
-//!
-//! Address derivation is deliberately a stand-in: `0x` + first 20 bytes of
-//! SHA-256(ed25519 pubkey), sized to fit the spec's VARCHAR(42) columns.
-//! B1 (Track B) hasn't settled this network's real wallet/address format or
-//! curve yet (§3 note, §7.11a) — swap this module out once it does.
+//! B1's real wallet/keypair format: ed25519 keypairs, wallet address =
+//! `0x` + first 20 bytes of SHA-256(ed25519 pubkey) (fits the schema's
+//! VARCHAR(42) columns). Chosen because it was already implemented and
+//! exercised here from A1 onward and never gave a reason to want
+//! something else — no separate curve/format decision needed. The actual
+//! B1 gap was never the format, it was that nothing signed real requests
+//! with it (see chain/wallet-cli) — DEV_MODE existed to let A2-A5 get
+//! built and tested before that piece existed, not because this format
+//! was provisional.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -24,7 +26,7 @@ pub enum AuthError {
     ClientTooOld(String, String),
 }
 
-pub fn derive_placeholder_address(pubkey: &VerifyingKey) -> String {
+pub fn derive_wallet_address(pubkey: &VerifyingKey) -> String {
     let hash = Sha256::digest(pubkey.as_bytes());
     format!("0x{}", hex::encode(&hash[..20]))
 }
@@ -35,13 +37,13 @@ pub fn derive_placeholder_address(pubkey: &VerifyingKey) -> String {
 ///
 /// DEV-MODE BYPASS: if `RENDER_POOL_AUTH_DEV_MODE=1` is set in the server's
 /// environment, this always succeeds and trusts `wallet_address` as given,
-/// with a warning logged on every call. This exists because the reference
-/// C++ clients in this scaffold do not hand-roll ed25519 signing (a crypto
-/// primitive that's genuinely risky to hand-write without a compiler
-/// available to test against) — real client-side signing needs a vetted
-/// library (e.g. libsodium) wired into cpu-client/gpu-client before this
-/// flag is ever unset in a real deployment. Never enable this outside
-/// local development.
+/// with a warning logged on every call. This exists because hand-rolling
+/// ed25519 signing in C++ is a real crypto primitive that's genuinely
+/// risky to get right without a vetted library — cpu-client/gpu-client
+/// instead shell out to chain/wallet-cli (a real Rust ed25519-dalek
+/// keypair/signing tool) when given a `--wallet-key` path, which is what
+/// actually lets this flag be unset. Never enable this outside local
+/// development.
 pub fn verify_signed_request(
     wallet_address: &str,
     public_key_hex: &str,
@@ -65,7 +67,7 @@ pub fn verify_signed_request(
     let verifying_key =
         VerifyingKey::from_bytes(&pubkey_arr).map_err(|_| AuthError::MalformedPublicKey)?;
 
-    let expected_address = derive_placeholder_address(&verifying_key);
+    let expected_address = derive_wallet_address(&verifying_key);
     if !expected_address.eq_ignore_ascii_case(wallet_address) {
         return Err(AuthError::AddressMismatch);
     }

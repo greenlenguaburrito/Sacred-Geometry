@@ -225,16 +225,96 @@ holding what the other wants) inside a single transaction spanning the
 whole decision. Re-ran the identical two-worker scenario twice after the
 fix: 32/32 `SUCCESS`, zero stuck, both times.
 
+### Token precision, real resolution ceiling, and a tile-slicing exploit closed
+
+Three related economics changes, all verified against the live server:
+
+- **Fruit/Seed ratio dropped from 10^18 to 10^6** (`0006_seed_precision.sql`)
+  — all Fruit-denominated columns are now `NUMERIC(36,6)`, freeing up
+  headroom on the whole-Fruit side (30 digits instead of 18) instead of
+  spending it on fractional precision nobody needed.
+- **`max_resolution_dimension` raised from 4096 to 16384** — not an
+  arbitrary bump: 16384 is Vulkan's guaranteed minimum
+  `maxImageDimension2D`, the largest single dimension every conformant GPU
+  in a heterogeneous worker pool is guaranteed to support.
+- **Closed a real tile-slicing exploit found while raising the tile cap to
+  match**: `V_total` used to multiply by tile *count*, so uploading the
+  same image sliced into more tiles minted more Fruit for identical real
+  work. Fixed by dropping tile count from the formula entirely —
+  `V_total = resolution_area * shader_complexity`, tile count is now
+  purely a distribution/DB-size bound with zero payout effect. Verified
+  live: an identical 16384×16384 upload produces the exact same
+  `cpu_royalty_amount`/`gpu_pool_value` whether sliced into 2 tiles or 8.
+
+`cpu-client` also stopped lying about two things it always could have
+gotten right: it now takes real `--width`/`--height`/`--tile-size` flags
+(a general ceiling-dividing tile slicer, not the old fixed 64×64/4×4 grid)
+and derives `shader_complexity_estimate` from the generated tree's actual
+node count instead of a flat `1.0`.
+
+### §7.5 tiered task routing — and a bug the live test caught
+
+`capability_tier` (1/2/3 from a worker's benchmark score) existed since A4
+but `poll()` never used it — one flat FIFO queue for every worker
+regardless of how demanding a tile was. Now there's one Redis queue per
+tier, keyed by tile pixel area × shader complexity (deliberately
+independent of the image's overall resolution — a 256×256 tile costs the
+same GPU time whether it's cut from a 2048×2048 image or a 16384×16384
+one). A worker only ever pulls its own tier or easier, never harder.
+
+Verified live with a real tier-1 and tier-3 worker: the tier-1 worker
+correctly got nothing from a tier-3-only job; the tier-3 worker claimed
+it. That same test also **surfaced a real bug**: a worker's own stuck
+sibling tile, sitting alone in its tier's queue, got popped, self-collided
+(the existing same-worker-can't-hold-both-replicas guard), got requeued to
+the *same* tier, and repeated — burning the entire bounded poll-retry
+budget on one tier and never falling through to real, available easier
+work. Fixed by shrinking the tier ceiling strictly downward after a
+*confirmed* self-collision (not after a plain "someone else already took
+it" race, which shouldn't narrow anything) — reverified against the exact
+scenario that reproduced it.
+
+### Wallet CLI + real B1 signing — DEV_MODE actually turned off and proven
+
+`server/src/auth.rs`'s ed25519 wallet format (address = `0x` +
+SHA-256(pubkey)[..20]) was never really a placeholder — it was fully
+implemented from A1 onward, just permanently bypassed by
+`RENDER_POOL_AUTH_DEV_MODE` because nothing signed real requests with it.
+That gap is now closed:
+
+- **`chain/wallet-cli`** — a real, standalone Rust binary
+  (ed25519-dalek, same as the server) with `generate`/`address`/`sign`/
+  `balance` subcommands. Stands in for B2's physical secure-element
+  appliance with a software equivalent — same identity/signing role, no
+  hardware to fabricate here. `sign` writes its message to a temp file
+  rather than taking it as a `--message` argument once anything larger
+  than a trivial string is involved (a submit's `task_id:pixels_base64`
+  blows past a Windows command line's ~32K character limit for any real
+  tile size — caught before it became a real bug, not after).
+- **`GET /wallet/:address/balance`** — new read-only endpoint, no auth
+  needed (a balance is already public ledger state).
+- **`cpu-client`/`gpu-client` both take `--wallet-key <path>`** and shell
+  out to `wallet-cli` (via a shared `subprocess.h`/`wallet_signer.h`,
+  extracted out of `spirv_compile.cpp`'s existing glslangValidator-launching
+  code rather than hand-rolling process launching twice) to sign every
+  request that needs it, instead of hand-rolling ed25519 in C++.
+
+**Verified for real, with `RENDER_POOL_AUTH_DEV_MODE` fully unset** (not
+just compiled): a genuinely signed `/worker/register` call succeeds; a
+tampered signature and a mismatched `wallet_address` both get rejected
+with `401`; `cpu-client --wallet-key` uploads a real signed job; two
+`gpu-client --wallet-key` instances register, poll, render, and submit
+entirely with real signatures; the folder settles `SETTLED` with the
+exact expected `V_total` split, and `gpu_share_ledger` shows both workers
+credited identically per tile (a clean `Match` consensus, not a tiebreak).
+
 ## Known simplifications (read before extending)
 
-- **No real client-side signing.** `server/src/auth.rs` verifies ed25519
-  signatures for real, but hand-writing ed25519 in C++ without a compiler
-  available to test against was judged too risky (crypto bugs are a bad
-  place to guess). The server has a `RENDER_POOL_AUTH_DEV_MODE=1` escape
-  hatch that trusts the client-supplied wallet address outright — **dev/test
-  only, never enable this in a real deployment.** Wiring a vetted C++ crypto
-  library (libsodium, etc.) into cpu-client/gpu-client is the next step
-  before this flag can go away.
+- **Real client-side signing now exists** (`chain/wallet-cli` + `--wallet-key`
+  on both clients — see the write-up above), so `RENDER_POOL_AUTH_DEV_MODE=1`
+  is no longer required. It's still there as a convenience escape hatch for
+  quick local testing without generating a key — **still dev/test only,
+  never enable in a real deployment** — but it's no longer the only path.
 - **The Vulkan compute engine (`gpu-client --engine vulkan`, the default) is
   a genuine headless GPU implementation, verified working end-to-end** on
   real hardware (Windows + AMD Radeon RX 570 + Vulkan SDK 1.4.357.0):
@@ -265,9 +345,9 @@ fix: 32/32 `SUCCESS`, zero stuck, both times.
 - **Job folders are one JSON POST, not a real multipart archive upload** —
   reasonable for a single-shader manifest, revisit if a folder needs to
   carry multiple files.
-- **`VARCHAR(42)` wallet addresses are a placeholder**, inherited from the
-  original spec's Ethereum-style sizing assumption. Track B (B1) hasn't
-  settled this network's real address format yet.
+- **`VARCHAR(42)` wallet addresses fit the real format**, not a
+  placeholder: B1 settled on ed25519 + `0x` + SHA-256(pubkey)[..20], which
+  is exactly 42 characters (`server/src/auth.rs::derive_wallet_address`).
 - **Floating-point determinism across different GPU vendors/drivers is a
   real, unresolved risk, not something this build fixes.** The spec's
   redundant-consensus design assumes two workers raymarching the same
@@ -314,11 +394,17 @@ cd gpu-client && cmake -B build && cmake --build build && build/Debug/gpu-client
 ```
 
 `cpu-client` flags: `--host`, `--port`, `--wallet` (random per-process
-default otherwise), `--count` (generations to produce, default 5),
-`--seed` (RNG seed, for reproducing a specific mutation sequence). Each
-generation is its own job folder, sliced into the same `kTileGridCols` x
-`kTileGridRows` grid (16 tiles by default) as before — queueing **two**
-render_task replicas per tile server-side (32 rows per generation).
+default otherwise; ignored if `--wallet-key` is given), `--count`
+(generations to produce, default 5), `--seed` (RNG seed, for reproducing a
+specific mutation sequence), `--width`/`--height` (default 1024×1024;
+`config.rs::max_resolution_dimension` caps this at 16384),  `--tile-size`
+(default 256 — real distribution granularity, no payout effect), and
+`--wallet-key <path>`/`--wallet-cli <path>` to sign uploads for real via
+`chain/wallet-cli` instead of running unsigned against
+`RENDER_POOL_AUTH_DEV_MODE=1`. Each generation is its own job folder,
+sliced into a real `width`×`height`/`tile-size` grid — queueing **two**
+render_task replicas per tile server-side. `gpu-client` takes the same
+`--wallet-key`/`--wallet-cli` pair.
 
 Pass `--engine software` to `gpu-client` instead if Vulkan init fails (it
 prints why and suggests this) or you just want to exercise the
@@ -345,25 +431,36 @@ Matches `master_plan_1.md` §5:
 /server/verify      consensus + epsilon comparison logic (built and wired into A4 submit)
 /server/payout      A5 PPS payout ledger + junk-folder penalty (built)
 /server/stake.rs    §7.2 stake + slash (built)
-/server/chain.rs    B1 stub settlement ledger (mint-on-settle) — internal only, not real Track B
+/server/chain.rs    B1 settlement ledger (mint-on-settle) — real wallet format, still an
+                    internal-only ledger (no external tradability/bridge/DEX — §7.1 open question)
+/server/routes/wallet.rs   GET /wallet/:address/balance (public, no auth)
 /shared/schema      SQL migrations (sqlx-managed)
 /shared             cross-client C++ headers: fixed test shader, JSON/base64/HTTP/wallet-id
-                    helpers, and the shader-compile harness (shader_harness.h,
-                    spirv_compile.*) shared between cpu-client's self-validation and
-                    gpu-client's real rendering
+                    helpers, the shader-compile harness (shader_harness.h, spirv_compile.*)
+                    shared between cpu-client's self-validation and gpu-client's real
+                    rendering, and subprocess.h/wallet_signer.h for shelling out to wallet-cli
 /cpu-client         C++: sdf_genome.h (the real evolutionary generator) + slicer/uploader,
-                    generation and upload on separate threads
+                    generation and upload on separate threads, real --wallet-key signing
 /gpu-client         C++: task poller + two execution engines — real Vulkan compute
-                    (vulkan_compute.*) and the original software-raymarcher fallback
-/gallery, /chain, /appliance   placeholders — not started (A7, Track B)
+                    (vulkan_compute.*) and the original software-raymarcher fallback,
+                    real --wallet-key signing
+/chain/wallet-cli   Rust: real self-custodial ed25519 wallet CLI (B1) — generate/address/
+                    sign/balance, standalone Cargo project (not a workspace member)
+/gallery, /appliance   placeholders — not started (A7; B2 is physical hardware, out of
+                    scope for this repo — chain/wallet-cli is its software stand-in)
 ```
 
 ## Next steps, roughly in order
 
-1. Wire a real C++ crypto library into both clients; retire
-   `RENDER_POOL_AUTH_DEV_MODE`. (Decided: a self-custodial wallet CLI, not
-   an approval-relay app — see the collusion/custody discussion this
-   session. Deferred for now.)
-2. Model real numbers for `min_stake_amount`/`slash_fraction` against
+1. Model real numbers for `min_stake_amount`/`slash_fraction` against
    expected per-task payout — §7.2's placeholders are testable, not
    calibrated.
+2. Extend the real evolutionary generator's shaders beyond the current
+   primitive/boolean set, or decide video/frame support (explicitly
+   deferred this session — no frame dimension in the schema yet, and
+   `max_resolution_dimension`/`max_tiles_per_folder` would need
+   revisiting for a multi-frame job).
+3. `chain/wallet-cli`'s key storage is a raw file, not a hardened keystore
+   (no OS-keychain integration, no passphrase encryption at rest) —
+   fine for this scaffold's dev/test purposes, a real gap before anyone
+   relies on it for anything with real value behind it.

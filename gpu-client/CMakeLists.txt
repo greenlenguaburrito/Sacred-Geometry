@@ -11,6 +11,8 @@ add_executable(gpu-client
     src/vulkan_compute.cpp
     ../shared/spirv_compile.cpp
     ../shared/http_client.cpp
+    ../shared/subprocess.cpp
+    ../shared/wallet_signer.cpp
 )
 
 target_include_directories(gpu-client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)

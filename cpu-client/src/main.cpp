@@ -16,9 +16,13 @@
 // uploading a shader that only fails later at render time. A generation
 // that fails this check is logged and skipped, not uploaded.
 //
-// Auth note: this client does not sign requests (no ed25519 in C++ here —
-// see server/src/auth.rs's RENDER_POOL_AUTH_DEV_MODE doc comment for why).
-// Run the server with RENDER_POOL_AUTH_DEV_MODE=1 for this client to work.
+// Auth: pass --wallet-key <path> (a chain/wallet-cli-generated keyfile) to
+// sign real requests via wallet_signer.h -- shells out to wallet-cli
+// rather than hand-rolling ed25519 in C++ (see server/src/auth.rs's
+// RENDER_POOL_AUTH_DEV_MODE doc comment for why that's the real gap this
+// closes, not the wallet format itself). Without --wallet-key, uploads
+// carry empty public_key_hex/signature and only work against a server run
+// with RENDER_POOL_AUTH_DEV_MODE=1 -- the same as before this existed.
 
 // wallet_id.h pulls in <windows.h>, which #defines min/max macros that
 // collide with std::min below unless this is set first.
@@ -30,6 +34,7 @@
 #include "json_min.h"
 #include "http_client.h"
 #include "wallet_id.h"
+#include "wallet_signer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -82,13 +87,14 @@ double complexity_estimate_for(int nodeCount) {
     return std::min(static_cast<double>(nodeCount), 100.0);
 }
 
-std::string build_manifest_json(const std::string& wallet_address, const std::string& glslSource, int width,
-                                 int height, int tileSize, double complexityEstimate) {
+std::string build_manifest_json(const std::string& wallet_address, const std::string& public_key_hex,
+                                 const std::string& signature, const std::string& glslSource, int width, int height,
+                                 int tileSize, double complexityEstimate) {
     std::ostringstream j;
     j << "{"
       << "\"wallet_address\":\"" << wallet_address << "\","
-      << "\"public_key_hex\":\"\","
-      << "\"signature\":\"\","
+      << "\"public_key_hex\":\"" << public_key_hex << "\","
+      << "\"signature\":\"" << signature << "\","
       << "\"client_version\":\"0.1.0\","
       << "\"resolution_width\":" << width << ","
       << "\"resolution_height\":" << height << ","
@@ -137,7 +143,8 @@ private:
 };
 
 void generator_thread_main(UploadQueue& queue, const std::string& wallet_address, int count, unsigned int seed,
-                            int width, int height, int tileSize) {
+                            int width, int height, int tileSize, const std::string& walletCliPath,
+                            const std::string& walletKeyPath) {
     std::mt19937 rng(seed);
     std::unique_ptr<sdf_genome::Node> genome = sdf_genome::random_tree(rng, 2);
 
@@ -156,12 +163,28 @@ void generator_thread_main(UploadQueue& queue, const std::string& wallet_address
             continue;
         }
 
+        // §3 upload.rs signs over the raw glsl_source bytes -- sign the
+        // exact same string that's about to be JSON-escaped into the
+        // manifest below, not the escaped form.
+        std::string public_key_hex, signature;
+        if (!walletKeyPath.empty()) {
+            std::string error;
+            auto signed_req = wallet_signer::sign(walletCliPath, walletKeyPath, glsl, error);
+            if (!signed_req) {
+                std::cerr << "cpu-client: generation " << i << " failed to sign, skipping upload: " << error << "\n";
+                continue;
+            }
+            public_key_hex = signed_req->public_key_hex;
+            signature = signed_req->signature;
+        }
+
         int nodeCount = sdf_genome::count_nodes(genome.get());
         double complexity = complexity_estimate_for(nodeCount);
         std::cout << "cpu-client: generation " << i << " (" << nodeCount
                   << " nodes, complexity " << complexity << ") compiled clean, queueing for upload at "
                   << width << "x" << height << "\n";
-        queue.push(build_manifest_json(wallet_address, glsl, width, height, tileSize, complexity));
+        queue.push(build_manifest_json(wallet_address, public_key_hex, signature, glsl, width, height, tileSize,
+                                        complexity));
 
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
@@ -197,6 +220,11 @@ int main(int argc, char** argv) {
     int width = 1024;
     int height = 1024;
     int tileSize = 256;
+    // Path to a chain/wallet-cli-generated keyfile ("wallet-cli generate
+    // --out <path>"). Empty means unsigned requests, same as before this
+    // existed (only works against RENDER_POOL_AUTH_DEV_MODE=1).
+    std::string walletKeyPath;
+    std::string walletCliPath = "wallet-cli.exe";
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string flag = argv[i];
@@ -209,6 +237,8 @@ int main(int argc, char** argv) {
         else if (flag == "--width") width = std::atoi(value.c_str());
         else if (flag == "--height") height = std::atoi(value.c_str());
         else if (flag == "--tile-size") tileSize = std::atoi(value.c_str());
+        else if (flag == "--wallet-key") walletKeyPath = value;
+        else if (flag == "--wallet-cli") walletCliPath = value;
     }
 
     if (width <= 0 || height <= 0 || tileSize <= 0) {
@@ -216,12 +246,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!walletKeyPath.empty()) {
+        std::string error;
+        auto address = wallet_signer::get_address(walletCliPath, walletKeyPath, error);
+        if (!address) {
+            std::cerr << "cpu-client: could not resolve wallet address from --wallet-key: " << error << "\n";
+            return 1;
+        }
+        wallet_address = *address;
+    }
+
     std::cout << "cpu-client: generating " << count << " shader variants (seed " << seed << ") as wallet "
-              << wallet_address << " at " << width << "x" << height << " (tile size " << tileSize << ")...\n";
+              << wallet_address << " at " << width << "x" << height << " (tile size " << tileSize << ")"
+              << (walletKeyPath.empty() ? " [unsigned]" : " [signed]") << "...\n";
 
     UploadQueue queue;
     std::thread generator(generator_thread_main, std::ref(queue), wallet_address, count, seed, width, height,
-                           tileSize);
+                           tileSize, walletCliPath, walletKeyPath);
     std::thread uploader(uploader_thread_main, std::ref(queue), host, port);
 
     generator.join();

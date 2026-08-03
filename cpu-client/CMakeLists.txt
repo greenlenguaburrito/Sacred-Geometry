@@ -8,6 +8,8 @@ add_executable(cpu-client
     src/main.cpp
     ../shared/http_client.cpp
     ../shared/spirv_compile.cpp
+    ../shared/subprocess.cpp
+    ../shared/wallet_signer.cpp
 )
 
 target_include_directories(cpu-client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)

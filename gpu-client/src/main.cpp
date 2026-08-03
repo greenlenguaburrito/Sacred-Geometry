@@ -15,14 +15,19 @@
 //   fixed shader regardless of what glsl_source the server actually sent —
 //   fine for exercising the queue/consensus machinery, not a real renderer.
 //
-// Auth note: see cpu-client/src/main.cpp — no client-side signing yet,
-// requires RENDER_POOL_AUTH_DEV_MODE=1 on the server.
+// Auth: pass --wallet-key <path> (a chain/wallet-cli-generated keyfile) to
+// sign real requests -- see cpu-client/src/main.cpp's doc comment for why
+// this shells out to wallet-cli rather than hand-rolling ed25519 in C++.
+// Without --wallet-key, requests carry empty public_key_hex/signature and
+// only work against RENDER_POOL_AUTH_DEV_MODE=1, same as before this
+// existed.
 
 #include "fixed_test_shader.h"
 #include "json_min.h"
 #include "base64_min.h"
 #include "http_client.h"
 #include "wallet_id.h"
+#include "wallet_signer.h"
 #include "vulkan_compute.h"
 
 #include <windows.h>
@@ -37,6 +42,28 @@ namespace {
 
 std::wstring to_wstring_ascii(const std::string& s) {
     return std::wstring(s.begin(), s.end());
+}
+
+struct SignedFields {
+    std::string public_key_hex;
+    std::string signature;
+};
+
+// Empty fields (unsigned request) when walletKeyPath is empty. gpu-client
+// has no "skip and try the next one" concept for a single register/
+// submit/report-failure call the way cpu-client does per-generation, so a
+// signing failure here fails the whole process closed rather than
+// silently sending an unsigned request.
+SignedFields sign_or_empty(const std::string& walletCliPath, const std::string& walletKeyPath,
+                           const std::string& message) {
+    if (walletKeyPath.empty()) return {};
+    std::string error;
+    auto signed_req = wallet_signer::sign(walletCliPath, walletKeyPath, message, error);
+    if (!signed_req) {
+        std::cerr << "gpu-client: failed to sign request, exiting: " << error << "\n";
+        std::exit(1);
+    }
+    return {signed_req->public_key_hex, signed_req->signature};
 }
 
 struct Vec3 {
@@ -118,6 +145,8 @@ int main(int argc, char** argv) {
     // across restarts.
     std::string wallet_address = wallet_id::generate_default_wallet_address();
     std::string engine = "vulkan";
+    std::string walletKeyPath;
+    std::string walletCliPath = "wallet-cli.exe";
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string flag = argv[i];
@@ -126,11 +155,23 @@ int main(int argc, char** argv) {
         else if (flag == "--port") port = std::atoi(value.c_str());
         else if (flag == "--wallet") wallet_address = value;
         else if (flag == "--engine") engine = value;
+        else if (flag == "--wallet-key") walletKeyPath = value;
+        else if (flag == "--wallet-cli") walletCliPath = value;
     }
 
     if (engine != "vulkan" && engine != "software") {
         std::cerr << "gpu-client: unknown --engine \"" << engine << "\" (expected vulkan or software)\n";
         return 1;
+    }
+
+    if (!walletKeyPath.empty()) {
+        std::string error;
+        auto address = wallet_signer::get_address(walletCliPath, walletKeyPath, error);
+        if (!address) {
+            std::cerr << "gpu-client: could not resolve wallet address from --wallet-key: " << error << "\n";
+            return 1;
+        }
+        wallet_address = *address;
     }
 
     // Constructed unconditionally so its constructor's Vulkan init attempt
@@ -155,11 +196,13 @@ int main(int argc, char** argv) {
     // and reports the result. This scaffold reports a fixed mid-tier score.
     const double benchmark_score = 500.0;
 
+    // §3 worker.rs::register signs over "register:{client_version}".
+    SignedFields regSigned = sign_or_empty(walletCliPath, walletKeyPath, "register:0.1.0");
     std::ostringstream reg;
     reg << "{"
         << "\"wallet_address\":\"" << wallet_address << "\","
-        << "\"public_key_hex\":\"\","
-        << "\"signature\":\"\","
+        << "\"public_key_hex\":\"" << regSigned.public_key_hex << "\","
+        << "\"signature\":\"" << regSigned.signature << "\","
         << "\"client_version\":\"0.1.0\","
         << "\"benchmark_score\":" << benchmark_score << "}";
 
@@ -225,12 +268,14 @@ int main(int argc, char** argv) {
                 std::cerr << "gpu-client: Vulkan render failed for task " << task_id << ": " << renderResult.error
                           << "\n";
 
+                // §3 worker.rs::report_failure signs over "failure:{task_id}".
+                SignedFields failSigned = sign_or_empty(walletCliPath, walletKeyPath, "failure:" + task_id);
                 std::ostringstream failBody;
                 failBody << "{"
                          << "\"task_id\":\"" << task_id << "\","
                          << "\"worker_wallet\":\"" << wallet_address << "\","
-                         << "\"public_key_hex\":\"\","
-                         << "\"signature\":\"\","
+                         << "\"public_key_hex\":\"" << failSigned.public_key_hex << "\","
+                         << "\"signature\":\"" << failSigned.signature << "\","
                          << "\"client_version\":\"0.1.0\","
                          << "\"error_message\":\"" << json_min::escape(renderResult.error) << "\""
                          << "}";
@@ -258,12 +303,14 @@ int main(int argc, char** argv) {
 
         std::string pixelsB64 = base64_min::encode_floats(pixels);
 
+        // §3 worker.rs::submit signs over "{task_id}:{pixels_base64}".
+        SignedFields submitSigned = sign_or_empty(walletCliPath, walletKeyPath, task_id + ":" + pixelsB64);
         std::ostringstream submitBody;
         submitBody << "{"
                    << "\"task_id\":\"" << task_id << "\","
                    << "\"worker_wallet\":\"" << wallet_address << "\","
-                   << "\"public_key_hex\":\"\","
-                   << "\"signature\":\"\","
+                   << "\"public_key_hex\":\"" << submitSigned.public_key_hex << "\","
+                   << "\"signature\":\"" << submitSigned.signature << "\","
                    << "\"client_version\":\"0.1.0\","
                    << "\"pixels_base64\":\"" << pixelsB64 << "\","
                    << "\"step_count\":" << totalSteps << "}";

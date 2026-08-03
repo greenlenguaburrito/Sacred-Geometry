@@ -1,0 +1,74 @@
+// A2 — CPU Architect Client (vertical-slice scaffold).
+//
+// The real evolutionary GLSL generator, tile/frame slicer, and async
+// uploader (master_plan_1.md §2 A2) aren't built yet. This program does the
+// minimum needed to validate the queue -> render -> verify loop end-to-end
+// per §6: package the one fixed test shader (shared/fixed_test_shader.h) as
+// a single-tile job folder and upload it.
+//
+// Auth note: this client does not sign requests (no ed25519 in C++ here —
+// see server/src/auth.rs's RENDER_POOL_AUTH_DEV_MODE doc comment for why).
+// Run the server with RENDER_POOL_AUTH_DEV_MODE=1 for this client to work.
+
+#include "fixed_test_shader.h"
+#include "json_min.h"
+#include "http_client.h"
+
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+std::wstring to_wstring_ascii(const std::string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+std::string build_manifest_json(const std::string& wallet_address) {
+    using namespace fixed_test_shader;
+    std::ostringstream j;
+    j << "{"
+      << "\"wallet_address\":\"" << wallet_address << "\","
+      << "\"public_key_hex\":\"\","
+      << "\"signature\":\"\","
+      << "\"client_version\":\"0.1.0\","
+      << "\"resolution_width\":" << kResolutionWidth << ","
+      << "\"resolution_height\":" << kResolutionHeight << ","
+      << "\"tiles\":[{\"x1\":0,\"y1\":0,\"x2\":" << kResolutionWidth << ",\"y2\":" << kResolutionHeight << "}],"
+      << "\"shader_complexity_estimate\":1.0,"
+      << "\"glsl_source\":\"" << json_min::escape(kGlslSource) << "\""
+      << "}";
+    return j.str();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::wstring host = L"127.0.0.1";
+    int port = 8080;
+    std::string wallet_address = "0x1111111111111111111111111111111111111111";
+
+    for (int i = 1; i + 1 < argc; i += 2) {
+        std::string flag = argv[i];
+        std::string value = argv[i + 1];
+        if (flag == "--host") host = to_wstring_ascii(value);
+        else if (flag == "--port") port = std::atoi(value.c_str());
+        else if (flag == "--wallet") wallet_address = value;
+    }
+
+    std::cout << "cpu-client: uploading fixed test shader ("
+              << fixed_test_shader::kResolutionWidth << "x" << fixed_test_shader::kResolutionHeight
+              << ", 1 tile) as wallet " << wallet_address << "...\n";
+
+    HttpResponse resp = http_post_json(host, port, L"/upload", build_manifest_json(wallet_address));
+
+    if (resp.network_error) {
+        std::cerr << "cpu-client: failed to reach the server (is it running? "
+                     "see README re: RENDER_POOL_AUTH_DEV_MODE)\n";
+        return 1;
+    }
+
+    std::cout << "cpu-client: server responded " << resp.status_code << ": " << resp.body << "\n";
+    return resp.ok() ? 0 : 1;
+}

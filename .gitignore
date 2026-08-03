@@ -1,0 +1,5 @@
+/server/target
+/cpu-client/build
+/gpu-client/build
+*.pdb
+.env

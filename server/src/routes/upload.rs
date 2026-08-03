@@ -1,0 +1,142 @@
+//! A3 — server-side ingestion & queue. Accepts a job-folder manifest,
+//! verifies it, sandboxes the GLSL, and queues one render_task per tile.
+//!
+//! Simplification vs. the full spec: the "job folder" is collapsed into a
+//! single JSON POST body carrying `glsl_source` inline, rather than a real
+//! multipart archive upload — reasonable for the minimal vertical slice
+//! (§6), revisit if job folders grow to carry multiple files.
+
+use axum::{extract::State, http::StatusCode, Json};
+use redis::AsyncCommands;
+use uuid::Uuid;
+
+use crate::models::{UploadManifest, UploadResponse};
+use crate::{auth, redis_queue, sandbox, AppState};
+
+pub async fn upload(
+    State(state): State<AppState>,
+    Json(manifest): Json<UploadManifest>,
+) -> Result<Json<UploadResponse>, (StatusCode, String)> {
+    // §7.6 version-check on connect/task-poll — upload counts as a
+    // connect-adjacent action for an architect client.
+    auth::check_min_version(&manifest.client_version, state.config.min_client_version)
+        .map_err(|e| (StatusCode::UPGRADE_REQUIRED, e.to_string()))?;
+
+    auth::verify_signed_request(
+        &manifest.wallet_address,
+        &manifest.public_key_hex,
+        &manifest.signature,
+        manifest.glsl_source.as_bytes(),
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    // §4 — wallet blacklist check on every upload, at ingestion not payout.
+    let blacklisted: Option<(String,)> =
+        sqlx::query_as("SELECT wallet_address FROM wallet_blacklist WHERE wallet_address = $1")
+            .bind(&manifest.wallet_address)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(internal_err)?;
+    if blacklisted.is_some() {
+        return Err((StatusCode::FORBIDDEN, "wallet is blacklisted".into()));
+    }
+
+    // §7.7 — per-wallet upload rate limit, independent of the junk-folder
+    // crash penalty (A5). Fixed-window counter in Redis.
+    check_rate_limit(&state, &manifest.wallet_address).await?;
+
+    if manifest.tiles.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "manifest must include at least one tile".into()));
+    }
+
+    // §4 — static sandbox pass before a shader is ever queued.
+    sandbox::check_glsl_source(&manifest.glsl_source, state.config.max_loop_iterations)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
+    let mut tx = state.db.begin().await.map_err(internal_err)?;
+
+    let (folder_id,): (Uuid,) = sqlx::query_as(
+        "INSERT INTO job_folders (creator_address) VALUES ($1) RETURNING folder_id",
+    )
+    .bind(&manifest.wallet_address)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal_err)?;
+
+    let (shader_id,): (Uuid,) = sqlx::query_as(
+        "INSERT INTO shaders_pool (folder_id, creator_address, glsl_source, status)
+         VALUES ($1, $2, $3, 'PENDING_RENDER') RETURNING shader_id",
+    )
+    .bind(folder_id)
+    .bind(&manifest.wallet_address)
+    .bind(&manifest.glsl_source)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal_err)?;
+
+    let mut task_ids = Vec::with_capacity(manifest.tiles.len());
+    for tile in &manifest.tiles {
+        let (task_id,): (Uuid,) = sqlx::query_as(
+            "INSERT INTO render_tasks (shader_id, tile_x1, tile_y1, tile_x2, tile_y2, status)
+             VALUES ($1, $2, $3, $4, $5, 'QUEUED') RETURNING task_id",
+        )
+        .bind(shader_id)
+        .bind(tile.x1)
+        .bind(tile.y1)
+        .bind(tile.x2)
+        .bind(tile.y2)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal_err)?;
+        task_ids.push(task_id);
+    }
+
+    tx.commit().await.map_err(internal_err)?;
+
+    // Postgres is system of record (already committed above); Redis is the
+    // fast-poll queue layered on top.
+    let mut redis_conn = state.redis.clone();
+    for task_id in &task_ids {
+        redis_queue::push_task(&mut redis_conn, *task_id)
+            .await
+            .map_err(internal_err)?;
+    }
+
+    Ok(Json(UploadResponse {
+        folder_id,
+        shader_id,
+        task_ids,
+    }))
+}
+
+async fn check_rate_limit(
+    state: &AppState,
+    wallet_address: &str,
+) -> Result<(), (StatusCode, String)> {
+    let key = format!("render_pool:upload_rate:{}", wallet_address);
+    let mut conn = state.redis.clone();
+
+    let count: i64 = conn.incr(&key, 1).await.map_err(internal_err)?;
+    if count == 1 {
+        let _: () = conn
+            .expire(&key, state.config.upload_rate_limit_window_secs as i64)
+            .await
+            .map_err(internal_err)?;
+    }
+
+    if count > state.config.upload_rate_limit_per_window as i64 {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "upload rate limit exceeded: {} uploads per {}s window",
+                state.config.upload_rate_limit_per_window, state.config.upload_rate_limit_window_secs
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn internal_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
+    tracing::error!("internal error: {}", e);
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+}

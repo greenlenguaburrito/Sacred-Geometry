@@ -43,9 +43,56 @@ inline bool is_null_body(const std::string& body) {
     return body.substr(start, end - start + 1) == "null";
 }
 
-// Extracts the value of `"key":"..."` (a simple, non-escaped string field —
-// fine for UUIDs and timestamps, NOT safe for arbitrary escaped text like
-// glsl_source). Returns empty string if not found.
+// Reverses escape() above: \", \\, \/, \n, \r, \t, \b, \f, and \u00XX (the
+// only \u form escape() ever emits — control chars < 0x20; not a full
+// UTF-16 surrogate-pair decoder). Without this, a field like glsl_source
+// comes back with literal two-character `\n` sequences instead of real
+// newlines — which is invalid GLSL, not just cosmetically wrong (this was
+// caught for real: glslangValidator rejected the harness-wrapped shader
+// with "illegal use of escape character" until this existed).
+inline std::string unescape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != '\\' || i + 1 >= s.size()) {
+            out += s[i];
+            continue;
+        }
+        char next = s[i + 1];
+        switch (next) {
+            case '"': out += '"'; i++; break;
+            case '\\': out += '\\'; i++; break;
+            case '/': out += '/'; i++; break;
+            case 'n': out += '\n'; i++; break;
+            case 'r': out += '\r'; i++; break;
+            case 't': out += '\t'; i++; break;
+            case 'b': out += '\b'; i++; break;
+            case 'f': out += '\f'; i++; break;
+            case 'u':
+                if (i + 5 < s.size()) {
+                    unsigned int codepoint =
+                        static_cast<unsigned int>(std::strtoul(s.substr(i + 2, 4).c_str(), nullptr, 16));
+                    out += static_cast<char>(codepoint & 0xFF);
+                    i += 5;
+                } else {
+                    out += s[i];
+                }
+                break;
+            default:
+                out += s[i];
+                break;
+        }
+    }
+    return out;
+}
+
+// Extracts the value of `"key":"..."`. Unescapes standard JSON escapes (see
+// unescape() above) so the returned value matches the original string, not
+// its JSON-encoded form. Still a naive scanner for the *closing* quote —
+// safe as long as the value contains no literal `"` character (true for
+// every field this scaffold's clients currently read: UUIDs, timestamps,
+// and shared/fixed_test_shader.h's GLSL, which has none). A real JSON
+// library is the fix once that stops being true.
 inline std::string extract_string_field(const std::string& json, const std::string& key) {
     std::string needle = "\"" + key + "\":\"";
     size_t pos = json.find(needle);
@@ -53,7 +100,7 @@ inline std::string extract_string_field(const std::string& json, const std::stri
     size_t start = pos + needle.size();
     size_t end = json.find('"', start);
     if (end == std::string::npos) return "";
-    return json.substr(start, end - start);
+    return unescape(json.substr(start, end - start));
 }
 
 // Extracts the integer value of `"key":<number>` (no quotes). Returns false

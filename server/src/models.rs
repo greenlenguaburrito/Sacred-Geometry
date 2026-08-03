@@ -105,3 +105,50 @@ pub struct TaskSubmission {
     /// (collision point is deterministic per the spec's verification rule).
     pub step_count: i64,
 }
+
+/// A worker reporting that its assigned task failed to render (compile
+/// error / hardware crash) — feeds A5's junk-folder penalty (§4/§7). The
+/// server doesn't blindly trust a single report; `payout::handle_task_failure`
+/// only acts once a folder-wide failure fraction crosses the configured
+/// threshold, per the plan's "server-side watcher, not client-reported."
+#[derive(Debug, Deserialize)]
+pub struct TaskFailureReport {
+    pub task_id: Uuid,
+    pub worker_wallet: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+    pub error_message: String,
+}
+
+/// §7.2 stake request. `amount` is a decimal string (not f64) so a
+/// meaningful Seed amount doesn't lose precision in transit.
+#[derive(Debug, Deserialize)]
+pub struct StakeRequest {
+    pub wallet_address: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+    pub amount: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnstakeRequest {
+    pub wallet_address: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+}
+
+/// Wallet-to-wallet transfer within this network's own ledger (not a
+/// bridge/external chain -- see chain/README.md). `amount` is a decimal
+/// string, same reasoning as StakeRequest.
+#[derive(Debug, Deserialize)]
+pub struct TransferRequest {
+    pub wallet_address: String,
+    pub public_key_hex: String,
+    pub signature: String,
+    pub client_version: String,
+    pub to_address: String,
+    pub amount: String,
+}

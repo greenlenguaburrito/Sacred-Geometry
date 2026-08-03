@@ -1,10 +1,13 @@
 mod auth;
+mod chain;
 mod config;
 mod db;
 mod models;
+mod payout;
 mod redis_queue;
 mod routes;
 mod sandbox;
+mod stake;
 mod verify;
 
 use axum::routing::{get, post};
@@ -52,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     spawn_timeout_reaper(state.clone());
+    spawn_unstake_reaper(state.clone());
 
     let app = Router::new()
         .route("/health", get(routes::health::health))
@@ -59,6 +63,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/worker/register", post(routes::worker::register))
         .route("/worker/poll", post(routes::worker::poll))
         .route("/worker/submit", post(routes::worker::submit))
+        .route("/worker/report-failure", post(routes::worker::report_failure))
+        .route("/worker/stake", post(routes::stake::stake_handler))
+        .route("/worker/unstake", post(routes::stake::unstake_handler))
+        .route("/wallet/:address/balance", get(routes::wallet::balance))
+        .route("/wallet/transfer", post(routes::wallet::transfer))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -78,6 +87,20 @@ fn spawn_timeout_reaper(state: AppState) {
             interval.tick().await;
             if let Err(e) = routes::worker::reap_timed_out_tasks(&state).await {
                 tracing::error!("timeout reaper failed: {}", e);
+            }
+        }
+    });
+}
+
+/// §7.2's unstake cooldown daemon: finalizes withdrawals whose cooldown
+/// has elapsed. Same polling pattern as the timeout reaper.
+fn spawn_unstake_reaper(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            if let Err(e) = stake::finalize_matured_unstakes(&state).await {
+                tracing::error!("unstake reaper failed: {}", e);
             }
         }
     });

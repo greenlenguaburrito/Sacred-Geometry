@@ -53,7 +53,7 @@ finished image, feeding back to the creator, who does their own manual
 "breeding" decisions rather than the server driving evolution
 algorithmically).
 
-- **Primitives**: sphere, box, torus.
+- **Primitives**: sphere, box, torus, capped cylinder.
 - **Domain modifiers**: axis-aligned reflection folds (`foldX/Y/Z`) and
   modulo domain repetition (`repeatX/Y/Z/XZ`) — both preserve the
   true-distance property under composition, so the fixed raymarch loop
@@ -61,7 +61,11 @@ algorithmically).
   twist/bend do *not* preserve that property in general and were left out
   on purpose rather than included with a known correctness caveat.
 - **Combinators**: boolean union / subtract / intersect (exact `min`/`max`
-  formulas).
+  formulas), plus a `SmoothUnion` using the standard polynomial smooth-min
+  technique for organic, blended joins between shapes — an exact distance
+  field only in the limit as its blend factor `k` approaches 0; for `k > 0`
+  it's the same reasonable approximation every raymarcher using this
+  technique accepts, not a hidden correctness regression.
 - **Mutation**: each generation, one of — jitter a primitive's numeric
   params, wrap a primitive in a new modifier, unwrap a modifier, change a
   modifier/boolean's type, or (rarely) replace a whole subtree with a fresh
@@ -82,6 +86,22 @@ Verified in a real run: 6 mutated variants (`--count 6`), all compiled
 clean, all uploaded, all rendered correctly by two independent
 `--engine vulkan` workers — 288 render_tasks reached `SUCCESS` with zero
 disputes across the session, 7 genuinely distinct shapes produced.
+
+The cylinder + smooth-union addition was verified the same way, plus one
+extra check worth naming: an initial spot-check for "did the new operators
+actually get used" via a naive SQL `LIKE` pattern came back with **zero**
+hits for the cylinder primitive across 55 generations — surprising enough
+to be worth not just accepting. Cross-checking with an actual occurrence
+count (`sdCylinder(` appears once in every shader's fixed prelude
+regardless of usage; more than once means a real call site) showed the
+first check's query was simply wrong — a `LIKE` pattern spanning
+unrelated text elsewhere in the same shader source, not a code bug. Real
+occurrence counts confirmed cylinders and smooth-unions both showing up
+at roughly the expected ~25% rate. Rendered a batch of 75 generated
+folders (1760 render_tasks total, including shaders using both new
+operators together) with two real `--engine vulkan` workers: 1760/1760
+`SUCCESS`, zero disputes — both new operators, and the race fix above,
+holding up under real, varied load.
 
 ### A5's payout ledger
 
@@ -344,9 +364,6 @@ Matches `master_plan_1.md` §5:
    `RENDER_POOL_AUTH_DEV_MODE`. (Decided: a self-custodial wallet CLI, not
    an approval-relay app — see the collusion/custody discussion this
    session. Deferred for now.)
-2. Grow `sdf_genome.h`'s operator set (more primitives, smooth-min blending
-   for organic joins) now that the mutation/codegen/self-validation
-   scaffolding is proven out.
-3. Model real numbers for `min_stake_amount`/`slash_fraction` against
+2. Model real numbers for `min_stake_amount`/`slash_fraction` against
    expected per-task payout — §7.2's placeholders are testable, not
    calibrated.

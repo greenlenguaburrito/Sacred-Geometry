@@ -34,9 +34,14 @@
 
 namespace sdf_genome {
 
-enum class PrimType { Sphere, Box, Torus };
+enum class PrimType { Sphere, Box, Torus, Cylinder };
 enum class ModType { FoldX, FoldY, FoldZ, RepeatX, RepeatY, RepeatZ, RepeatXZ };
-enum class BoolType { Union, Subtract, Intersect };
+// SmoothUnion is the polynomial smooth-min technique (Quilez's widely-taught
+// formula for organic, blended joins between shapes) — still an exact
+// distance field in the limit k->0 (reduces to plain min), and a reasonable
+// (if not perfectly exact) approximation for k>0, same tradeoff every
+// raymarcher accepts for this technique.
+enum class BoolType { Union, Subtract, Intersect, SmoothUnion };
 enum class NodeKind { Primitive, Modifier, Boolean };
 
 inline bool is_repeat(ModType m) {
@@ -48,7 +53,9 @@ struct Node {
 
     // Primitive fields.
     PrimType primType = PrimType::Sphere;
-    double p0 = 0.5, p1 = 0.0, p2 = 0.0; // sphere: radius. box: half-extents x,y,z. torus: major R, minor r.
+    // sphere: radius (p0). box: half-extents x,y,z. torus: major R, minor r.
+    // cylinder: radius (p0), half-height (p1), axis along Y.
+    double p0 = 0.5, p1 = 0.0, p2 = 0.0;
     double ox = 0.0, oy = 0.0, oz = 0.0; // world-space offset.
 
     // Modifier fields (one child, in childA).
@@ -57,6 +64,7 @@ struct Node {
 
     // Boolean fields (two children).
     BoolType boolType = BoolType::Union;
+    double boolParam = 0.3; // SmoothUnion's blend radius k; unused otherwise.
 
     std::unique_ptr<Node> childA;
     std::unique_ptr<Node> childB;
@@ -73,7 +81,7 @@ inline std::unique_ptr<Node> random_primitive(std::mt19937& rng) {
     auto node = std::make_unique<Node>();
     node->kind = NodeKind::Primitive;
 
-    std::uniform_int_distribution<int> typeDist(0, 2);
+    std::uniform_int_distribution<int> typeDist(0, 3);
     node->primType = static_cast<PrimType>(typeDist(rng));
 
     std::uniform_real_distribution<double> offsetDist(-0.8, 0.8);
@@ -101,8 +109,22 @@ inline std::unique_ptr<Node> random_primitive(std::mt19937& rng) {
             node->p1 = r(rng);
             break;
         }
+        case PrimType::Cylinder: {
+            std::uniform_real_distribution<double> r(0.2, 0.55);
+            std::uniform_real_distribution<double> h(0.3, 0.9);
+            node->p0 = r(rng);
+            node->p1 = h(rng);
+            break;
+        }
     }
     return node;
+}
+
+inline void randomize_bool_param_if_needed(Node* node, std::mt19937& rng) {
+    if (node->boolType == BoolType::SmoothUnion) {
+        std::uniform_real_distribution<double> k(0.1, 0.5);
+        node->boolParam = k(rng);
+    }
 }
 
 inline std::unique_ptr<Node> random_modifier_param(std::mt19937& rng, std::unique_ptr<Node> child) {
@@ -132,8 +154,9 @@ inline std::unique_ptr<Node> random_tree(std::mt19937& rng, int depthBudget) {
     } else {
         auto node = std::make_unique<Node>();
         node->kind = NodeKind::Boolean;
-        std::uniform_int_distribution<int> boolDist(0, 2);
+        std::uniform_int_distribution<int> boolDist(0, 3);
         node->boolType = static_cast<BoolType>(boolDist(rng));
+        randomize_bool_param_if_needed(node.get(), rng);
         node->childA = random_tree(rng, depthBudget - 1);
         node->childB = random_tree(rng, depthBudget - 1);
         return node;
@@ -161,6 +184,10 @@ inline void jitter_primitive(Node* n, std::mt19937& rng) {
         case PrimType::Torus:
             n->p0 = std::clamp(n->p0 + delta(rng), 0.3, 1.1);
             n->p1 = std::clamp(n->p1 + delta(rng), 0.08, 0.45);
+            break;
+        case PrimType::Cylinder:
+            n->p0 = std::clamp(n->p0 + delta(rng), 0.15, 0.65);
+            n->p1 = std::clamp(n->p1 + delta(rng), 0.2, 1.0);
             break;
     }
 }
@@ -216,8 +243,13 @@ inline void mutate_node(std::unique_ptr<Node>& nodeRef, std::mt19937& rng, int d
 
         case NodeKind::Boolean:
             if (chance(rng) < 0.25) {
-                std::uniform_int_distribution<int> boolDist(0, 2);
+                std::uniform_int_distribution<int> boolDist(0, 3);
                 nodeRef->boolType = static_cast<BoolType>(boolDist(rng));
+                randomize_bool_param_if_needed(nodeRef.get(), rng);
+            } else if (nodeRef->boolType == BoolType::SmoothUnion && chance(rng) < 0.3) {
+                // Jitter the blend radius even when not switching type.
+                std::uniform_real_distribution<double> kDelta(-0.08, 0.08);
+                nodeRef->boolParam = std::clamp(nodeRef->boolParam + kDelta(rng), 0.05, 0.6);
             }
             mutate_node(nodeRef->childA, rng, depth + 1, maxDepth, maxNodes, currentNodeCount);
             mutate_node(nodeRef->childB, rng, depth + 1, maxDepth, maxNodes, currentNodeCount);
@@ -268,6 +300,9 @@ inline std::string emit_dist(const Node* n, const std::string& pExpr) {
                 case PrimType::Torus:
                     return "sdTorus(" + offsetExpr + ", vec2(" + format_float(n->p0) + ", " + format_float(n->p1) +
                            "))";
+                case PrimType::Cylinder:
+                    return "sdCylinder(" + offsetExpr + ", " + format_float(n->p1) + ", " + format_float(n->p0) +
+                           ")";
             }
             break;
         }
@@ -280,6 +315,8 @@ inline std::string emit_dist(const Node* n, const std::string& pExpr) {
                 case BoolType::Union: return "min(" + a + ", " + b + ")";
                 case BoolType::Subtract: return "max(-(" + a + "), " + b + ")";
                 case BoolType::Intersect: return "max(" + a + ", " + b + ")";
+                case BoolType::SmoothUnion:
+                    return "smin(" + a + ", " + b + ", " + format_float(n->boolParam) + ")";
             }
             break;
         }
@@ -306,6 +343,16 @@ inline std::string build_shader_source(const Node* root) {
         << "float sdTorus(vec3 p, vec2 t) {\n"
         << "    vec2 q = vec2(length(p.xz) - t.x, p.y);\n"
         << "    return length(q) - t.y;\n"
+        << "}\n"
+        << "float sdCylinder(vec3 p, float h, float r) {\n"
+        << "    vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, h);\n"
+        << "    return min(max(d.x, d.y), 0.0) + length(max(d, vec2(0.0)));\n"
+        << "}\n"
+        << "// Polynomial smooth-min (standard technique for organic, blended\n"
+        << "// joins between SDFs) -- reduces to plain min() as k approaches 0.\n"
+        << "float smin(float a, float b, float k) {\n"
+        << "    float h = max(k - abs(a - b), 0.0) / k;\n"
+        << "    return min(a, b) - h * h * k * 0.25;\n"
         << "}\n"
         << "\n"
         << "vec3 foldX(vec3 p) { p.x = abs(p.x); return p; }\n"
